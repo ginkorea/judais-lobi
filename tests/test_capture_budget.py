@@ -40,7 +40,7 @@ def test_real_run_model_audit_and_checkpoint_files_cannot_bypass_budget(scope,mo
     with pytest.raises(CaptureUnavailable):store.append(run.run_id,{'event':'synthetic','value':'x'*40})
     with pytest.raises(CaptureUnavailable):atomic_write_json(store.directory(run.run_id)/'checkpoint.json',{'synthetic':'x'*40})
     assert store.log_path(run.run_id).read_bytes()==original
-    assert not [p for p in scope.root.rglob('.capture-*') if p.name!='.capture-budget.lock']
+    assert not [p for p in scope.root.rglob('.staged-*')]
 
 
 def test_atomic_staging_space_is_counted_and_failure_keeps_original(scope,monkeypatch):

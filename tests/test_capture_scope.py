@@ -107,7 +107,7 @@ def test_failed_atomic_replace_keeps_original_and_removes_temporary(scope,monkey
     with pytest.raises(CaptureUnavailable) as error:captured.atomic(path,{"public":2})
     assert "synthetic private diagnostic" not in str(error.value)
     assert captured.read(path)==b'{"public":1}'
-    assert not list(path.parent.glob(".capture-*"))
+    assert not list(path.parent.glob(".staged-*"))
 
 
 def test_file_capacity_refuses_before_appending(scope,monkeypatch):

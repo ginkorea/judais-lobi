@@ -11,7 +11,6 @@ from pathlib import Path
 import stat
 import threading
 import time
-import uuid
 
 from core.runtime.capture import CaptureUnavailable
 
@@ -200,7 +199,6 @@ class CaptureBudget:
                 or expected_size is not None and (not append or type(expected_size) is not int or expected_size<0)):
             raise CaptureUnavailable()
         parent = fd = -1
-        temporary = ''
         try:
             with self.guard():
                 parent, leaf = self.parent(path)
@@ -214,16 +212,16 @@ class CaptureBudget:
                     new = 0
                 # Atomic replacement accounts for both old and staged bytes.
                 with self.guard(len(wire), new_entries=new if append else 1):
-                    if append:
-                        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
-                        if expected_size is None:flags |= os.O_CREAT
-                        fd = os.open(leaf, flags, 0o600, dir_fd=parent)
-                        size=self.file_info(fd).st_size
-                        if (size + len(wire) > self.file_limit()
-                                or expected_size is not None and size!=expected_size):raise CaptureUnavailable()
-                    else:
-                        temporary = '.capture-' + uuid.uuid4().hex
-                        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
+                    if not append:
+                        from core.durable import atomic_write_at
+                        atomic_write_at(parent, leaf, wire)
+                        return
+                    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
+                    if expected_size is None:flags |= os.O_CREAT
+                    fd = os.open(leaf, flags, 0o600, dir_fd=parent)
+                    size=self.file_info(fd).st_size
+                    if (size + len(wire) > self.file_limit()
+                            or expected_size is not None and size!=expected_size):raise CaptureUnavailable()
                     left = memoryview(wire)
                     while left:
                         written = os.write(fd, left)
@@ -231,17 +229,11 @@ class CaptureBudget:
                         left = left[written:]
                     os.fsync(fd)
                     os.close(fd); fd = -1
-                    if not append:
-                        os.replace(temporary, leaf, src_dir_fd=parent, dst_dir_fd=parent)
-                        temporary = ''
                     os.fsync(parent)
         except Exception:
             raise CaptureUnavailable() from None
         finally:
             if fd >= 0: os.close(fd)
-            if temporary:
-                try: os.unlink(temporary, dir_fd=parent)
-                except OSError: pass
             if parent >= 0: os.close(parent)
 
     def connect_sqlite(self, path):

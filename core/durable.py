@@ -244,6 +244,28 @@ def atomic_write_text(path: _PathLike, text: str, *,
     return target
 
 
+def atomic_write_at(directory: int, name: str, wire: bytes) -> None:
+    """Replace *name* in the open *directory* with *wire*, all or none of it.
+
+    :func:`atomic_write_text` for a caller that holds its directory by
+    descriptor, so no path is looked up again between the check and the write.
+    The file is private to its owner, and the directory is synced as well.
+    """
+    staged = ".staged-" + uuid.uuid4().hex
+    handle = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                     | os.O_CLOEXEC, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(wire)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(staged, name, src_dir_fd=directory, dst_dir_fd=directory)
+    except BaseException:
+        os.unlink(staged, dir_fd=directory)
+        raise
+    os.fsync(directory)
+
+
 def atomic_write_json(path: _PathLike, obj: Any, *,
                       indent: Optional[int] = None) -> Path:
     """:func:`atomic_write_text` of ``json.dumps(obj)``.
