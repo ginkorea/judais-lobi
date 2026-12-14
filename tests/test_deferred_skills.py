@@ -1,11 +1,13 @@
 """Task-scoped exposure does not widen the installed authority ceiling."""
 
+import ast
 import json
 from dataclasses import replace
 
 import pytest
 
 from core.contracts.schemas import PolicyPack
+from core.runtime.context_window import MissionWindow, ModelContextProfile
 from core.runtime.deferred_skills import DeferredSkills
 from core.runtime.grounding import GroundingConfig, GroundingValidator
 from core.runtime.mission import MissionCall, MissionStep, NATIVE_PROTOCOL
@@ -327,3 +329,70 @@ def test_unsupported_new_flag_combinations_refuse_before_loading(flag):
     args = SimpleNamespace(skill=[], defer_skills=True, **{flag: True})
     with pytest.raises(SystemExit, match="direct missions"):
         _load_skill(args)
+
+
+# ── a selection is bounded by the served model's window ─────────────────
+
+def big_library(active=(), size=4000):
+    names = ("alpha", "beta", "gamma")
+    found = DeferredSkills([
+        SkillManifest(name=name, description=name, allowed_tools=(tool,),
+                      prompt=f"{name.upper()} FULL INSTRUCTIONS. " + "x" * size * 4)
+        for name, tool in zip(names, ("catalog.search", "weather.read", "weather.read"))])
+    if active:
+        found.select(list(active))
+    return found
+
+
+def bounded(run, context, output=1000):
+    window = MissionWindow(model="m", provider="local")
+    window._profile = ModelContextProfile(context, output, source="test")
+    run.model = replace(run.model, window=window)
+    return window
+
+
+def test_selection_larger_than_the_window_loads_what_fits_and_names_the_rest():
+    run, model, _ = runner(tool_call("select_skills", skills=["beta", "alpha", "gamma"]),
+                           '{"answer":"done"}', deferred=big_library())
+    window = bounded(run, 14_000)
+    result = run.run("How do you classify this story?")
+    assert result.answer == "done"
+    receipt = ast.literal_eval(result.steps[0].output)
+    assert receipt["selected"] == ["beta"]
+    assert receipt["not_loaded"] == ["alpha", "gamma"]
+    system = model.seen[1][0]["content"]
+    assert "BETA FULL" in system and "ALPHA FULL" not in system
+    assert all(window.estimate(sent) <= window.limit_tokens for sent in model.seen)
+    assert "catalog.search" not in receipt["available_tools"]
+
+
+def test_remembered_selection_that_outgrew_the_window_is_cut_before_the_first_call():
+    run, model, _ = runner('{"answer":"done"}',
+                           deferred=big_library(active=("gamma", "alpha", "beta")))
+    window = bounded(run, 14_000)
+    assert run.run("Please translate that").answer == "done"
+    system = model.seen[0][0]["content"]
+    assert "GAMMA FULL" in system
+    assert "ALPHA FULL" not in system and "BETA FULL" not in system
+    assert window.estimate(model.seen[0]) <= window.limit_tokens
+
+
+def test_selection_that_fits_is_unchanged_and_a_single_skill_always_loads():
+    run, _, _ = runner(tool_call("select_skills", skills=["alpha", "beta", "gamma"]),
+                       '{"answer":"done"}', deferred=big_library())
+    bounded(run, 65_536)
+    receipt = ast.literal_eval(run.run("q").steps[0].output)
+    assert receipt["selected"] == ["alpha", "beta", "gamma"]
+    assert "not_loaded" not in receipt
+    run, _, _ = runner(tool_call("select_skills", skills=["alpha"]),
+                       '{"answer":"done"}', deferred=big_library())
+    bounded(run, 6_000)
+    assert ast.literal_eval(run.run("q").steps[0].output)["selected"] == ["alpha"]
+
+
+def test_a_skill_that_did_not_load_leaves_no_evidence_obligation():
+    run, _, _ = runner(tool_call("select_skills", skills=["beta", "alpha"]),
+                       '{"answer":"done"}', deferred=big_library())
+    bounded(run, 14_000)
+    run.run("q")
+    assert run.personality.deferred_skills.used == ("beta",)

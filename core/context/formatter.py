@@ -7,8 +7,15 @@ from core.context.models import FileSymbols, RepoMapData, SymbolDef
 
 
 def estimate_tokens(text: str) -> int:
-    """Rough token estimate: ~4 chars per token."""
-    return len(text) // 4
+    """Rough token estimate: ~4 ASCII chars per token, 1 per other char.
+
+    Chinese, Japanese, Korean, Thai and Cyrillic text costs close to one
+    token per character. Counting it as four to a token made a long Chinese
+    conversation look a quarter of its size, so the window never compacted it
+    and the endpoint refused the request.
+    """
+    wide = sum(1 for char in text if ord(char) > 127)
+    return (len(text) - wide) // 4 + wide
 
 
 def _normalize_whitespace(text: str) -> str:

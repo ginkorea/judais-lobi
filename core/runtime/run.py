@@ -643,6 +643,10 @@ class ToolPlane:
 #: and no second spelling of "unwatched" reaches the loop.
 NO_SUPERVISOR = "no_supervisor"
 
+#: How much of the input window the system turn and tool schemas may take once
+#: skills are loaded. The rest is for the conversation and the tool results.
+SKILL_WINDOW_SHARE = 0.5
+
 
 @dataclass(frozen=True)
 class Bounds:
@@ -3145,6 +3149,12 @@ class Run:
             raise ValueError("the skill selection tool name is already registered")
         self.plane.bus.register(library.descriptor(), self._select_skills)
         try:
+            if len(library.active) > 1:
+                # A remembered selection was measured on another turn, perhaps
+                # against another window or by a harness that did not measure.
+                fresh = library.clone()
+                fresh.active = fresh.used = ()
+                library = self._expose_fitting(fresh, library)
             if library.active:
                 # Rebuild checks from today's manifests and plane, never from
                 # persisted permissions or a previous run's validator.
@@ -3178,34 +3188,86 @@ class Run:
                     raise ValueError("recorded skills are not configured for this resume")
 
     def _select_skills(self, skills: Any = None, **unexpected: Any) -> dict:
-        """Change exposure atomically; retain the original governance ceiling."""
+        """Change exposure atomically; retain the original governance ceiling.
+
+        A selection larger than :data:`SKILL_WINDOW_SHARE` of the window loads
+        in the order it was named, as far as it fits. Skill text and tool
+        schemas sit in the pinned prefix, which compaction may not touch, so
+        an unbounded selection is a request the endpoint can only refuse, on
+        this step and on every later turn that remembers the selection.
+        """
         if unexpected:
             return {"error": "select_skills accepts only configured skill IDs"}
-        candidate = self.personality.deferred_skills.clone()
+        previous, before = self.personality, self.offered
+        base = previous.deferred_skills
         try:
-            candidate.select(skills)
-            names = [name for name in self.plane.offered if candidate.exposes(name)]
-            grounding = candidate.grounding([*names, candidate.tool_name,
-                                             self.plane.store_tool])
+            requested = base.clone()
+            requested.select(skills)
+            candidate = self._expose_fitting(base, requested)
         except (ValueError, TypeError):
+            self._expose(previous)
             return {"error": "skills must be a list of configured skill IDs"}
-        before = self.offered
-        previous = self.personality
-        self.personality = replace(
-            self.personality, deferred_skills=candidate, grounding=grounding,
-            critic=candidate.critic if candidate.needs_critic() else None)
-        after = self.offered
-        try:
-            if self.plane.plane_changed is not None:
-                self.plane.plane_changed(after)
         except Exception:
             self.personality = previous
             raise
+        after = self.offered
         self._pending.extend([f"-{name}" for name in before if name not in after]
                              + [f"+{name}" for name in after if name not in before]
                              + ["skill instructions updated"])
-        return {"selected": list(candidate.active), "available_tools": after,
-                "authority_changed": False}
+        result = {"selected": list(candidate.active), "available_tools": after,
+                  "authority_changed": False}
+        left = [name for name in requested.active if name not in candidate.active]
+        if left:
+            result["not_loaded"] = left
+            result["note"] = (
+                "The skills in not_loaded do not fit beside the selected ones. "
+                "Work with the selected skills first. If one in not_loaded is "
+                "still needed, select it alone afterwards. If the question can "
+                "be answered without them, answer it now.")
+        return result
+
+    def _expose(self, personality: Personality) -> None:
+        self.personality = personality
+        if self.plane.plane_changed is not None:
+            self.plane.plane_changed(self.offered)
+
+    def _with_skills(self, candidate: Any) -> Personality:
+        names = [name for name in self.plane.offered if candidate.exposes(name)]
+        grounding = candidate.grounding([*names, candidate.tool_name,
+                                         self.plane.store_tool])
+        return replace(
+            self.personality, deferred_skills=candidate, grounding=grounding,
+            critic=candidate.critic if candidate.needs_critic() else None)
+
+    def _expose_fitting(self, base: Any, requested: Any) -> Any:
+        """Expose *requested*, or the longest in-order part of it that fits.
+
+        Each attempt starts from *base*, so a skill that was never loaded
+        leaves no evidence obligation behind. The first skill always loads:
+        a selection that silently loaded nothing would loop.
+        """
+        self._expose(self._with_skills(requested))
+        if len(requested.active) < 2 or self._skills_fit():
+            return requested
+        kept: List[str] = []
+        for name in requested.active:
+            trial = base.clone()
+            trial.select([*kept, name])
+            self._expose(self._with_skills(trial))
+            if not kept or self._skills_fit():
+                kept.append(name)
+        chosen = base.clone()
+        chosen.select(kept)
+        self._expose(self._with_skills(chosen))
+        return chosen
+
+    def _skills_fit(self) -> bool:
+        """Whether the pinned prefix leaves the conversation its share."""
+        window = self.model.window
+        if window is None or window.limit_tokens <= 0:
+            return True
+        prefix = window.estimate([self.system_turn()]) + window.request_overhead()
+        return prefix <= int(window.limit_tokens * SKILL_WINDOW_SHARE)
 
     def _register_store(self) -> str:
         """Put the result store on the bus for the length of this run.

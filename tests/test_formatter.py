@@ -27,6 +27,10 @@ class TestEstimateTokens:
         # 100 chars = 25 tokens
         assert estimate_tokens("a" * 100) == 25
 
+    def test_chinese_is_about_one_token_per_character(self):
+        assert estimate_tokens("請翻譯成中文") == 6
+        assert estimate_tokens("請翻譯" + "a" * 8) == 5
+
 
 # ---------------------------------------------------------------------------
 # Symbol formatting
