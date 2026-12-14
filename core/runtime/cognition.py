@@ -1321,7 +1321,40 @@ def graph_header_record() -> Dict[str, Any]:
             GRAPH_PACKAGE_KEY: GRAPH_PACKAGE_VERSION}
 
 
-def read_graph(path: Any) -> Tuple[Optional[dict], List[dict], List[dict]]:
+def _project_cognition(record: Any, project: Any) -> Dict[str, Any]:
+    from core.runtime.capture import CaptureUnavailable, decode, encode
+    try:
+        raw = decode(encode(record))
+        return decode(encode(project("native.cognition", raw)))
+    except Exception:
+        raise CaptureUnavailable() from None
+
+
+def _captured_log(path: Any, project: Any = None):
+    from core.runtime.capture_scope import active_capture
+    from core.runtime.capture import CaptureUnavailable
+    from core.runtime.captured_log import CapturedLog
+    scope=active_capture()
+    if scope is not None:return CapturedLog(scope,path,"cognition")
+    if project is not None:raise CaptureUnavailable()
+    return None
+
+
+def _append_projected(path: Any, lines: str, *, project: Any = None) -> None:
+    log=_captured_log(path,project)
+    if log is not None:
+        from core.runtime.capture import decode
+        for line in lines.splitlines():
+            if line.strip():log.append(decode(line.encode("utf-8")))
+        return
+    if project is not None:
+        from core.runtime.capture import decode
+        lines = "\n".join(canonical(_project_cognition(decode(line.encode("utf-8")), project))
+                           for line in lines.splitlines() if line.strip())
+    fsync_append(path, lines)
+
+
+def read_graph(path: Any, *, project: Any = None) -> Tuple[Optional[dict], List[dict], List[dict]]:
     """``(header, events, notes)`` out of a :data:`GRAPH_LOG`.
 
     :func:`read_reasoning`'s shape exactly, down to the three-tuple, because
@@ -1340,18 +1373,22 @@ def read_graph(path: Any) -> Tuple[Optional[dict], List[dict], List[dict]]:
     ``n`` to be its position.
     """
     target = Path(path)
+    captured=_captured_log(target,project)
     if not target.exists():
         return None, [], []
     header: Optional[dict] = None
     events: List[dict] = []
     notes: List[dict] = []
-    for line in target.read_text(encoding="utf-8").splitlines():
+    for line in ([canonical(row) for row in captured.records()] if captured is not None
+                 else target.read_text(encoding="utf-8").splitlines()):
         if not line.strip():
             continue
         try:
             record = json.loads(line)
         except ValueError:
             continue
+        if project is not None and captured is None:
+            record = _project_cognition(record, project)
         if not isinstance(record, dict):
             raise ReplayRefused(f"a graph log line is a record: {record!r}")
         if GRAPH_SCHEMA_KEY in record:
@@ -1436,7 +1473,7 @@ def related_rows(working: Any) -> Tuple[RelatedEdge, ...]:
                  for edge in getattr(working, "edges", ()))
 
 
-def read_reasoning(path: Any) -> Tuple[Optional[dict], List[dict], List[dict]]:
+def read_reasoning(path: Any, *, project: Any = None) -> Tuple[Optional[dict], List[dict], List[dict]]:
     """``(header, events, notes)`` out of a :data:`REASONING_LOG`.
 
     Lines are told apart by what they carry rather than by position: the
@@ -1459,12 +1496,14 @@ def read_reasoning(path: Any) -> Tuple[Optional[dict], List[dict], List[dict]]:
     refused too — an unversioned log is the same problem without the clue.
     """
     target = Path(path)
+    captured=_captured_log(target,project)
     if not target.exists():
         return None, [], []
     header: Optional[dict] = None
     events: List[dict] = []
     notes: List[dict] = []
-    for line in target.read_text(encoding="utf-8").splitlines():
+    for line in ([canonical(row) for row in captured.records()] if captured is not None
+                 else target.read_text(encoding="utf-8").splitlines()):
         if not line.strip():
             continue
         try:
@@ -1486,6 +1525,8 @@ def read_reasoning(path: Any) -> Tuple[Optional[dict], List[dict], List[dict]]:
             # of a killed process — and the case it cannot be right about
             # still refuses, one layer down, in the kernel.
             continue
+        if project is not None and captured is None:
+            record = _project_cognition(record, project)
         if not isinstance(record, dict):
             raise ReplayRefused(f"a reasoning line is a record: {record!r}")
         if SCHEMA_KEY in record:
@@ -1658,6 +1699,9 @@ class ShadowCognition:
     surprising one.
     """
 
+    def _append(self, path: Any, lines: str) -> None:
+        _append_projected(path, lines, project=self._project)
+
     def __init__(self, path: Any, run_id: str = "", *,
                  state: Optional[CognitiveState] = None,
                  written: int = 0, compiling: bool = False,
@@ -1666,9 +1710,10 @@ class ShadowCognition:
                  unsolved: bool = False, steering: bool = False,
                  graphing: bool = False,
                  graph: Optional[KnowledgeGraph] = None,
-                 graph_written: int = 0) -> None:
+                 graph_written: int = 0, project: Any = None) -> None:
         #: Where the log is.
         self.path = Path(path)
+        self._project = project
         #: The run whose receipts these are — the first term of every
         #: evidence locator, and the one thing in this object that differs
         #: between a recorded run and a replay of it.
@@ -1901,7 +1946,7 @@ class ShadowCognition:
         with self._lock:
             try:
                 if declarations or declarations.discrepancies:
-                    fsync_append(self.path,
+                    self._append(self.path,
                                  canonical(declarations.as_record()))
             except Exception as exc:                # noqa: BLE001 - the point
                 self._stopped(exc)
@@ -2182,7 +2227,7 @@ class ShadowCognition:
             shown = sum(1 for number in range(1, len(groups) + 1)
                         if STEERING_GROUP.format(number=number) in rendered)
             try:
-                fsync_append(self.path, canonical({
+                self._append(self.path, canonical({
                     NOTE_KEY: STEERING_NOTE,
                     "groups": len(groups),
                     "shown": shown,
@@ -2386,7 +2431,7 @@ class ShadowCognition:
                 continue
             self._noted.add(violation.key)
             try:
-                fsync_append(self.path, canonical({
+                self._append(self.path, canonical({
                     NOTE_KEY: VIOLATION_NOTE,
                     "constraint": violation.constraint,
                     "entity": violation.entity,
@@ -2446,7 +2491,7 @@ class ShadowCognition:
         fresh = self.graph.events[self._graph_written:]
         if not fresh:
             return
-        fsync_append(self.graph_path, "\n".join(
+        self._append(self.graph_path, "\n".join(
             canonical(deep_copy(event)) for event in fresh))
         self._graph_written = int(fresh[-1]["n"])
 
@@ -2494,7 +2539,7 @@ class ShadowCognition:
         self.graphing = False
         self.graph = None
         try:
-            fsync_append(self.path, canonical({
+            self._append(self.path, canonical({
                 NOTE_KEY: UNGRAPHED_NOTE,
                 "error": f"{type(exc).__name__}: {exc}",
                 "written": self._written,
@@ -2550,7 +2595,7 @@ class ShadowCognition:
         # their evidence should be. Through the kernel's own copy owner,
         # which is the whole reason it has one — a second recursive walk
         # over a record here would be the next place the same bug lands.
-        fsync_append(self.path, "\n".join(
+        self._append(self.path, "\n".join(
             canonical(deep_copy(event)) for event in fresh))
         self._written = int(fresh[-1]["n"])
 
@@ -2566,7 +2611,7 @@ class ShadowCognition:
         self.compile_failures += 1
         self.compiling = False
         try:
-            fsync_append(self.path, canonical({
+            self._append(self.path, canonical({
                 NOTE_KEY: UNCOMPILED_NOTE,
                 "error": f"{type(exc).__name__}: {exc}",
                 "written": self._written,
@@ -2593,7 +2638,7 @@ class ShadowCognition:
         self.failures += 1
         self.on = False
         try:
-            fsync_append(self.path, canonical({
+            self._append(self.path, canonical({
                 NOTE_KEY: UNLOADED_NOTE,
                 "error": f"{type(exc).__name__}: {exc}",
                 "written": self._written,
@@ -2614,7 +2659,7 @@ class ShadowCognition:
         self.watch_failures += 1
         self.watching = False
         try:
-            fsync_append(self.path, canonical({
+            self._append(self.path, canonical({
                 NOTE_KEY: UNWATCHED_NOTE,
                 "error": f"{type(exc).__name__}: {exc}",
                 "written": self._written,
@@ -2642,7 +2687,7 @@ class ShadowCognition:
             return
         self._said_unsolved = True
         try:
-            fsync_append(self.path, canonical({
+            self._append(self.path, canonical({
                 NOTE_KEY: UNSOLVED_NOTE,
                 "extra": SOLVER_EXTRA,
                 "constraints": list(solver_names(self.constraints)),
@@ -2664,7 +2709,7 @@ class ShadowCognition:
         self.check_failures += 1
         self.checking = False
         try:
-            fsync_append(self.path, canonical({
+            self._append(self.path, canonical({
                 NOTE_KEY: UNCHECKED_NOTE,
                 "error": f"{type(exc).__name__}: {exc}",
                 "written": self._written,
@@ -2685,7 +2730,7 @@ class ShadowCognition:
         self.steer_failures += 1
         self.steering = False
         try:
-            fsync_append(self.path, canonical({
+            self._append(self.path, canonical({
                 NOTE_KEY: UNSTEERED_NOTE,
                 "error": f"{type(exc).__name__}: {exc}",
                 "written": self._written,
@@ -2706,7 +2751,7 @@ class ShadowCognition:
         self.failures += 1
         self.on = False
         try:
-            fsync_append(self.path, canonical({
+            self._append(self.path, canonical({
                 NOTE_KEY: STOPPED_NOTE,
                 "error": f"{type(exc).__name__}: {exc}",
                 "written": self._written,
@@ -2792,15 +2837,16 @@ def open_shadow(store: Any, run_id: str, *,
     :class:`~core.runtime.run.Store` by hand owes the same ``try``.
     """
     directory = Path(store.directory(run_id))
+    project = store.project_native if getattr(store, "capture", None) is not None else None
     path = directory / REASONING_LOG
     # The prompt-facing switches, resolved ONCE and carried onto both
     # paths below. A door that resolved them on the fresh path only is a
     # resumed run that quietly stopped showing the model its own view — and
     # would now quietly stop offering its planner the frontier as well.
     view = {"compiling": compiling, "budget_chars": budget_chars,
-            "steering": steering, "graphing": graphing}
+            "steering": steering, "graphing": graphing, "project": project}
     if path.exists():
-        header, events, notes = read_reasoning(path)
+        header, events, notes = read_reasoning(path, project=project)
         # Through `_state_of`, which exists so that "what version was this
         # log written under" is answered in one place; re-spelling the
         # envelope here would be the second owner the function was written
@@ -2824,7 +2870,7 @@ def open_shadow(store: Any, run_id: str, *,
                                               == UNSOLVED_NOTE
                                               for note in notes),
                                  **dict(view, **_open_graph(directory,
-                                                            graphing)))
+                                                            graphing, project=project)))
         # The one thing a resume reads off the manifest, and the one thing
         # that is not in the log: a constraint is not a kernel event, so
         # there is nothing here to replay and nothing to load twice. See
@@ -2836,8 +2882,8 @@ def open_shadow(store: Any, run_id: str, *,
         if shadow.graph is not None:
             shadow._harvest.seed_from(shadow.state, shadow.graph)
         return shadow
-    fsync_append(path, canonical(header_record()))
-    view.update(_open_graph(directory, graphing))
+    _append_projected(path, canonical(header_record()), project=project)
+    view.update(_open_graph(directory, graphing, project=project))
     if resumed:
         # THE GAP, said out loud. A resumed run re-records its recorded
         # results into the result store (`core.runtime.resume`) rather than
@@ -2853,7 +2899,7 @@ def open_shadow(store: Any, run_id: str, *,
         # resume were never offered to this store. It is the sibling of
         # `STOPPED_NOTE` and it is not an error — this is a working shadow
         # that started late, not a broken one.
-        fsync_append(path, canonical({NOTE_KEY: RESUMED_NOTE}))
+        _append_projected(path, canonical({NOTE_KEY: RESUMED_NOTE}), project=project)
     shadow = ShadowCognition(path, run_id, **view)
     # The pack, after the header and the note and before anything else: the
     # notes are about the FILE and the pack is the first thing the STORE
@@ -2864,7 +2910,7 @@ def open_shadow(store: Any, run_id: str, *,
     return shadow
 
 
-def _open_graph(directory: Path, graphing: bool) -> Dict[str, Any]:
+def _open_graph(directory: Path, graphing: bool, *, project: Any = None) -> Dict[str, Any]:
     """The topology for this run: a new one and a header, or the one on disk.
 
     :func:`open_shadow`'s door for the second file, returning the two
@@ -2894,8 +2940,8 @@ def _open_graph(directory: Path, graphing: bool) -> Dict[str, Any]:
         return {}
     path = directory / GRAPH_LOG
     if path.exists():
-        header, events, _notes = read_graph(path)
+        header, events, _notes = read_graph(path, project=project)
         return {"graph": _graph_of(header, events),
                 "graph_written": len(events)}
-    fsync_append(path, canonical(graph_header_record()))
+    _append_projected(path, canonical(graph_header_record()), project=project)
     return {"graph": KnowledgeGraph(), "graph_written": 0}

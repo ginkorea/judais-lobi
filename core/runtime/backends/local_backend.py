@@ -906,6 +906,7 @@ class LocalBackend(Backend):
             res = self._post(body, stream=False)
         self._raise_for_status(res, body)
         payload = res.json() or {}
+        self.report_response_model(payload.get("model"))
         # What actually answered, said as the SERVER names it: a request
         # for `local-model` served by `gpt-oss-20b` is a fact worth having
         # on the record, and it is the one moment this backend learns it.
@@ -1097,6 +1098,7 @@ class LocalBackend(Backend):
                         chunk = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    self.report_response_model(chunk.get("model"))
                     found = Usage.from_payload(chunk.get("usage"))
                     if found is not None:
                         seen = found

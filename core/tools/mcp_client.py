@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from core.tools.descriptors import SandboxProfile, ToolDescriptor
+from core.runtime.capture import current_capture_call, current_capture_input
 
 _IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 _SCHEMES = frozenset({"stdio", "http"})
@@ -785,6 +786,14 @@ class McpToolSpec:
         return list((self.input_schema or {}).get("required") or [])
 
 
+class _CapturedMcpTuple(tuple):
+    """Keep the existing four-tuple contract; metadata is never answer prose."""
+    def __new__(cls, values, source):
+        result = super().__new__(cls, values)
+        result.capture_source = source
+        return result
+
+
 @dataclass(frozen=True)
 class McpCallResult:
     """One answer to ``tools/call``, flattened to what the ToolBus carries."""
@@ -793,6 +802,7 @@ class McpCallResult:
     text: str = ""
     is_error: bool = False
     structured: Optional[Any] = None
+    capture_source: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
 
     def as_tuple(self) -> Tuple[int, str, str]:
         """``(exit_code, stdout, stderr)`` — the shape ToolBus unpacks.
@@ -833,7 +843,10 @@ class McpCallResult:
         method both of them go through would change that contract for
         tools that have nothing structured to carry.
         """
-        return (*self.as_tuple(), self.evidence)
+        values = (*self.as_tuple(), self.evidence)
+        if self.capture_source is not None:
+            return _CapturedMcpTuple(values, self.capture_source)
+        return values
 
 
 # ---------------------------------------------------------------------------
@@ -1082,7 +1095,12 @@ class McpClient:
             raise McpConnectionError(
                 f"not connected to {self._transport.name}; call start() first"
             )
-        raw = self._submit(session.call_tool(name, arguments or {}))
+        call_id = current_capture_call()
+        options = {"meta": {"taipan.session.capture_id": call_id}} if call_id else {}
+        input_ref = current_capture_input()
+        if call_id and input_ref is not None:
+            options["meta"]["taipan.session.inputs"] = input_ref
+        raw = self._submit(session.call_tool(name, arguments or {}, **options))
         return self._flatten(name, raw)
 
     @staticmethod
@@ -1105,6 +1123,9 @@ class McpClient:
             text="\n".join(parts),
             is_error=bool(getattr(raw, "isError", False)),
             structured=structured,
+            capture_source=({"kind": "mcp", "reference":
+                (getattr(raw, "meta", None) or {}).get("taipan.session.delivery")}
+                if current_capture_call() else None),
         )
 
 

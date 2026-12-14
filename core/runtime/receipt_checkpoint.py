@@ -135,6 +135,17 @@ class ReceiptCheckpoint:
                         "source_redacted": result.redacted,
                         "redacted": safe != original or result.redacted,
                         "redacted_paths": changed}
+            projected = self.store.project_native("native.receipt", document)
+            for key in ("version", "run_id", "receipt_id", "index", "call", "tool",
+                        "handle", "branch", "exit_code", "quoted_history",
+                        "has_evidence", "source_redacted"):
+                if projected.get(key) != document[key]:
+                    from core.runtime.capture import CaptureUnavailable
+                    raise CaptureUnavailable()
+            if projected != document:
+                projected["redacted"] = True
+                projected["redacted_paths"] = [*document["redacted_paths"], "/"]
+            document = projected
             raw = json.dumps(document, ensure_ascii=False, allow_nan=False,
                              separators=(",", ":")).encode("utf-8")
             if len(raw) > MAX_BYTES:
@@ -144,8 +155,11 @@ class ReceiptCheckpoint:
                               (receipt_id + ".json"), raw.decode("utf-8"))
             return {"version": 1, "state": "ready", "id": receipt_id,
                     "sha256": digest, "bytes": len(raw),
-                    "redacted": safe != original or result.redacted}
+                    "redacted": document["redacted"]}
         except Exception:
+            if getattr(self.store, "capture", None) is not None:
+                from core.runtime.capture import CaptureUnavailable
+                raise CaptureUnavailable() from None
             return {"version": 1, "state": "unavailable"}
 
     def load(self, record: Mapping[str, Any]) -> ReceiptLoad:
@@ -161,12 +175,12 @@ class ReceiptCheckpoint:
             path = self.store.directory(self.run_id) / DIRECTORY / (ref.id + ".json")
             with path.open("rb") as stream:
                 raw = stream.read(ref.size_bytes + 1)
-            return self.decode(self.run_id, record, raw)
+            return self.decode(self.run_id, record, raw, project=self.store.project_native)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             return ReceiptLoad(notice=UNAVAILABLE)
 
     @staticmethod
-    def decode(run_id: str, record: Mapping[str, Any], raw: bytes) -> ReceiptLoad:
+    def decode(run_id: str, record: Mapping[str, Any], raw: bytes, *, project: Any = None) -> ReceiptLoad:
         """Validate already captured bytes without opening a store or dispatching.
 
         Uses the same event binding and redaction as local recovery. A caller
@@ -210,7 +224,13 @@ class ReceiptCheckpoint:
                 return ReceiptLoad(notice=UNAVAILABLE)
             # Narrow and re-scrub for secrets newly known by this process.
             newly_changed: List[str] = []
-            safe = _safe_json(payload, changed=newly_changed)
+            if project is not None:
+                projected_payload = project("native.receipt_payload", payload)
+                if projected_payload != payload:
+                    newly_changed.append("/")
+                safe = _safe_json(projected_payload, changed=newly_changed)
+            else:
+                safe = _safe_json(payload, changed=newly_changed)
             if not isinstance(safe, dict):
                 return ReceiptLoad(notice=UNAVAILABLE)
             arguments, text, error = safe["arguments"], safe["text"], safe["error"]

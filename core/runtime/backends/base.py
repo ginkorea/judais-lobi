@@ -615,6 +615,28 @@ class CallMetadata:
     stop_reason: str = "unavailable"
     stop_source: str = "unavailable"
     physical_attempts: Optional[int] = None
+    # Raw bounded label travels only to the existing host projection. It must
+    # never enter repr/as_record, native telemetry or a pre-projection digest.
+    response_model: Optional[str] = field(default=None, repr=False)
+    response_state: str = "missing"
+
+    def observed_response(self, value: Any) -> "CallMetadata":
+        if self.response_state in {"invalid", "conflict"}:
+            return self
+        if value is None or (isinstance(value, str) and value == ""):
+            return self
+        if (not isinstance(value, str) or len(value) > 200
+                or not value.isprintable() or not value.strip()
+                or "://" in value or value.startswith("/")):
+            return replace(self, response_model=None, response_state="invalid")
+        if self.response_model is not None and self.response_model != value:
+            return replace(self, response_model=None, response_state="conflict")
+        return replace(self, response_model=value, response_state="reported")
+
+    def response_identity(self) -> Dict[str, Any]:
+        """Transport to the host only; this is not a persistent record."""
+        return {"schema": "judais.response-model/1", "state": self.response_state,
+                "model": self.response_model}
 
     @classmethod
     def for_request(cls, provider: str, model: Any, endpoint: Any = None) -> "CallMetadata":
@@ -746,6 +768,9 @@ class Backend(ABC):
 
     def start_call_metadata(self, model: Any, endpoint: Any = None) -> None:
         self._metadata(CallMetadata.for_request(self.provider_name, model, endpoint))
+
+    def report_response_model(self, value: Any) -> None:
+        self._metadata((self.last_call_metadata or CallMetadata()).observed_response(value))
 
     def report_stop(self, value: Any) -> None:
         self._metadata((self.last_call_metadata or CallMetadata()).stopped(value))

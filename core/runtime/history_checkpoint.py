@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.durable import RunStore, atomic_write_text
@@ -40,14 +41,18 @@ def save(store: RunStore, run_id: str, turns: Any) -> None:
         raise ValueError("this run already has a conversation history checkpoint")
     safe = [{"role": item["role"], "content": scrub_secrets(item["content"])}
             for item in messages]
-    value = {"version": 1, "run_id": run_id, "messages": safe}
-    data = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    value = store.project_native("native.history", {
+        "version": 1, "run_id": run_id, "messages": safe})
+    safe = validate_history(value.get("messages"), max_chars=MAX_BYTES)
+    data = json.dumps(value, ensure_ascii=False, separators=(",", ":"),
+                      sort_keys=store.capture is not None)
     if len(data.encode("utf-8")) > MAX_BYTES:
         raise ValueError("redacted history exceeds the checkpoint byte allowance")
     digest = hashlib.sha256(data.encode("utf-8")).hexdigest()
     store.update_meta(run_id, **{META_KEY: {"state": "pending", "version": 1}})
     # atomic_write_text stages beside the destination with mode 0600, flushes
     # and fsyncs the file, then replaces it. Do not change that owner here.
+    store.seal_native("native.history",run_id,digest,slot="snapshot")
     atomic_write_text(store.directory(run_id) / FILENAME, data)
     store.update_meta(run_id, **{META_KEY: {
         "state": "ready", "version": 1, "sha256": digest,
@@ -68,11 +73,27 @@ def load(store: RunStore, run_id: str, meta: Dict[str, Any]
         return None, ""
     ref = meta[META_KEY]
     try:
-        if not isinstance(ref, dict) or ref.get("state") != "ready":
+        if (not isinstance(ref, dict) or ref.get("state") != "ready"
+                or type(ref.get("version")) is not int or ref["version"]!=1
+                or type(ref.get("turns")) is not int or ref["turns"]<0
+                or not isinstance(ref.get("sha256"),str)
+                or not re.fullmatch("[0-9a-f]{64}",ref["sha256"])):
             return [], UNAVAILABLE
-        with (store.directory(run_id) / FILENAME).open("rb") as handle:
-            data = handle.read(MAX_BYTES + 1)
-        return decode(run_id, meta, data)
+        # The local metadata is a locator, not authority. Permission is checked
+        # against the host's canonical source seal before the original opens.
+        expected=store.authorize_native("native.history",run_id,ref.get("sha256", ""),slot="snapshot")
+        data=store.read_native_file(store.directory(run_id) / FILENAME,MAX_BYTES)
+        if store.capture is not None and hashlib.sha256(data).hexdigest()!=expected:
+            return [], UNAVAILABLE
+        turns, notice = decode(run_id, meta, data)
+        if turns:
+            value = store.project_native("native.history.read", {
+                "version": 1, "run_id": run_id, "messages": turns})
+            projected = validate_history(value.get("messages"), max_chars=MAX_BYTES)
+            if projected != turns:
+                notice = "Conversation history restored with governed masking."
+            turns = projected
+        return turns, notice
     except (OSError, ValueError, TypeError):
         return [], UNAVAILABLE
 

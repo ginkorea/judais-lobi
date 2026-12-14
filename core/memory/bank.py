@@ -265,9 +265,13 @@ def open_bank(env: Optional[str] = None, *, principal: Optional[str] = None,
     for the same store the mission is already recording to.  One owner of
     "where runs are": that function.
     """
+    from core.runtime.capture_scope import active_capture
+    capture = active_capture()
     root = bank_root(env)
     if root is None:
         return None
+    if capture is not None:
+        root = capture.directory("memory")
     if runs is None:
         from core.durable import open_run_store
         runs = open_run_store()
@@ -460,13 +464,27 @@ class MemoryBank:
                  recall_tokens: int = RECALL_TOKENS,
                  hint_titles: int = RECALL_HINT_TITLES,
                  embedding_model: str = "text-embedding-3-large"):
-        self.root = Path(path).expanduser()
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.db_path = self.root / self.FILENAME
+        from core.runtime.capture_scope import active_capture
+        from core.runtime.capture import CaptureUnavailable
+        self._capture = active_capture()
+        if self._capture is not None:
+            if (not isinstance(path, (str, Path))
+                    or principal is not None and not isinstance(principal, str)
+                    or not isinstance(skill, str)):
+                raise CaptureUnavailable()
+            self.root = self._capture.directory("memory")
+            self.db_path = self._capture.sqlite_file("memory", str(Path(path).expanduser()))
+        else:
+            self.root = Path(path).expanduser()
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.db_path = self.root / self.FILENAME
         raw_principal = (principal if principal is not None
                          else os.getenv(PRINCIPAL_ENV))
         self.principal = (raw_principal or "").strip() or DEFAULT_PRINCIPAL
         self.skill = (skill or "").strip()
+        if self._capture is not None:
+            self.principal = self._capture.opaque("memory-principal", self.principal)
+            self.skill = self._capture.opaque("memory-skill", self.skill)
         #: The episodic half.  ``None`` is a bank whose recall is notes only,
         #: which is what a caller with no durable run store has.
         self.runs = runs
@@ -478,13 +496,17 @@ class MemoryBank:
         #: The run the ``memory_write`` tool stamps on what it writes.  Set
         #: by :meth:`register_on`, because that is a per-run act.
         self.run_id = ""
+        self._captured_memory = None
+        if self._capture is not None:
+            from core.runtime.captured_memory import CapturedMemory
+            self._captured_memory = CapturedMemory(self._capture, self.db_path, self.principal, self.skill)
         self._ensure_db()
 
     # ── schema ──────────────────────────────────────────────────────────
 
     def _ensure_db(self) -> None:
-        with sqlite3.connect(self.db_path) as con:
-            con.executescript("""
+        with self._connect() as con:
+            schema = """
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS blocks(
                 id INTEGER PRIMARY KEY,
@@ -517,10 +539,98 @@ class MemoryBank:
             );
             CREATE UNIQUE INDEX IF NOT EXISTS notes_digest
                 ON notes(principal, skill, digest);
-            """)
+            """
+            if self._capture is not None:
+                schema = schema.replace("PRAGMA journal_mode=WAL;", "PRAGMA journal_mode=DELETE;")
+            con.executescript(schema)
+
+    def _require_scope(self):
+        from core.runtime.capture_scope import active_capture
+        from core.runtime.capture import CaptureUnavailable
+        if active_capture() is not self._capture:raise CaptureUnavailable()
 
     def _connect(self) -> sqlite3.Connection:
+        self._require_scope()
+        if self._capture is not None:
+            return self._capture.connect_sqlite(self.db_path)
         return sqlite3.connect(self.db_path)
+
+    def _project_memory(self, kind: str, payload: dict, *,
+                        preserve: tuple = (), texts: tuple = ()) -> dict:
+        if self._capture is None:
+            return payload
+        from core.runtime.capture import CaptureUnavailable
+        if any(not isinstance(payload.get(key), str) for key in texts):
+            raise CaptureUnavailable()
+        projected = self._capture.project("native.memory." + kind, payload, preserve=preserve)
+        if any(not isinstance(projected.get(key), str) for key in texts):
+            raise CaptureUnavailable()
+        if "sources" in projected and (not isinstance(projected["sources"], list)
+                or not all(isinstance(source, str) for source in projected["sources"])):
+            raise CaptureUnavailable()
+        return projected
+
+    _BLOCK_COLUMNS = ("id", "label", "kind", "body", "reason", "source", "run_id", "as_of", "ts")
+    _NOTE_COLUMNS = ("id", "title", "body", "importance", "as_of", "sources", "run_id", "ts", "embedding_hex")
+
+    def _memory_record(self, kind, row):
+        values = list(row)
+        if kind == "note":
+            from core.runtime.capture import decode
+            values[5] = decode(b'{"sources":' + str(values[5] or "[]").encode() + b'}')["sources"]
+            if len(values) == 8:
+                values.append(None)
+            if values[8] is not None:
+                from core.runtime.capture import CaptureUnavailable, MAX_RECORD_BYTES
+                if (not isinstance(values[8], (bytes, bytearray, memoryview))
+                        or len(values[8]) > MAX_RECORD_BYTES // 2):
+                    raise CaptureUnavailable()
+                values[8] = bytes(values[8]).hex()
+        return dict(zip(self._BLOCK_COLUMNS if kind == "block" else self._NOTE_COLUMNS, values))
+
+    def _seal_memory_row(self, kind, con, row_id):
+        columns = self._BLOCK_COLUMNS if kind == "block" else self._NOTE_COLUMNS
+        table = "blocks" if kind == "block" else "notes"
+        sql_columns = list(columns)
+        if kind == "note":
+            sql_columns[-1] = "embedding"
+        row = con.execute("SELECT " + ",".join(sql_columns) + " FROM " + table + " WHERE id=?", (row_id,)).fetchone()
+        raw = self._memory_record(kind, row)
+        clean = self._captured_memory.save(kind, raw)
+        if kind == "note" and any(clean[k] != raw[k] for k in ("title", "body")):
+            clean["embedding_hex"] = None
+            # The seal must describe the exact row that is persisted, including
+            # removal of a vector derived from newly protected prose.
+            clean = self._captured_memory.save(kind, clean)
+        values = [clean[k] for k in columns[1:]]
+        if kind == "note":
+            values[4] = json.dumps(values[4])
+            values[-1] = bytes.fromhex(values[-1]) if values[-1] is not None else None
+        con.execute("UPDATE " + table + " SET " + ",".join(k + "=?" for k in sql_columns[1:]) + " WHERE id=?",
+                    (*values, row_id))
+
+    def _project_note_row(self, row: Sequence[Any]) -> Sequence[Any]:
+        if self._capture is None:
+            return row
+        raw_record = self._memory_record("note", row)
+        current = self._captured_memory.read("note", raw_record)
+        row = [current[k] for k in self._NOTE_COLUMNS]
+        row[5] = json.dumps(row[5])
+        row[8] = bytes.fromhex(row[8]) if row[8] is not None else None
+        from core.runtime.capture import decode
+        sources = decode(b'{"sources":' + str(row[5] or "[]").encode() + b'}')["sources"]
+        payload = {"id":row[0], "title":row[1], "body":row[2], "importance":row[3],
+                   "as_of":row[4], "sources":sources, "run_id":row[6], "ts":row[7]}
+        clean = self._project_memory("note", payload, preserve=("id","importance","run_id","ts"),
+            texts=("title","body","as_of","run_id"))
+        result = [clean["id"],clean["title"],clean["body"],clean["importance"],clean["as_of"],
+                  json.dumps(clean["sources"]),clean["run_id"],clean["ts"]]
+        if len(row)>8:
+            # A vector derived from newly protected prose must not influence
+            # current recall; use the already-supported lexical path.
+            result.append(row[8] if all(clean[k]==payload[k] == raw_record[k]
+                                       for k in ("title","body")) else None)
+        return result
 
     @property
     def _where(self) -> Tuple[str, Tuple[str, str]]:
@@ -540,8 +650,13 @@ class MemoryBank:
         clause, values = self._where
         with self._connect() as con:
             rows = con.execute(
-                f"SELECT id,label,kind,body,reason,source,run_id,as_of "
+                f"SELECT id,label,kind,body,reason,source,run_id,as_of,ts "
                 f"FROM blocks WHERE {clause} ORDER BY id", values).fetchall()
+        if self._capture is not None:
+            names=("id","label","kind","body","reason","source","run_id","as_of")
+            current = [self._captured_memory.read("block", self._memory_record("block", row)) for row in rows]
+            return [Block(**self._project_memory("block", {k: value[k] for k in names},
+                preserve=("id","kind","run_id"),texts=names[1:])) for value in current]
         return [Block(id=row[0], label=row[1], kind=row[2], body=row[3],
                       reason=row[4], source=row[5], run_id=row[6],
                       as_of=row[7]) for row in rows]
@@ -602,6 +717,12 @@ class MemoryBank:
         and a token pasted into a "fact" would be pinned into every system
         turn from then on.
         """
+        if self._capture is not None:
+            raw={"action":action,"label":label,"kind":kind,"body":body,"reason":reason,
+                 "source":source,"run_id":run_id or self.run_id,"as_of":as_of}
+            value=self._project_memory("block",raw,preserve=("action","label","kind","run_id"),
+                texts=tuple(raw))
+            action,label,kind,body,reason,source,run_id,as_of=(value[key] for key in raw)
         verb = (action or "").strip().lower()
         if verb not in ("add", "replace", "delete"):
             return (1, "", f"action must be one of: add, replace, delete "
@@ -623,6 +744,13 @@ class MemoryBank:
         clause, values = self._where
         if verb == "delete":
             with self._connect() as con:
+                if self._captured_memory is not None:
+                    row = con.execute("SELECT " + ",".join(self._BLOCK_COLUMNS) +
+                        f" FROM blocks WHERE {clause} AND label=?", (*values, key)).fetchone()
+                    if row is not None:
+                        raw = self._memory_record("block", row)
+                        self._captured_memory.read("block", raw)
+                        self._captured_memory.save("block", raw, delete=True)
                 cursor = con.execute(
                     f"DELETE FROM blocks WHERE {clause} AND label=?",
                     (*values, key))
@@ -666,12 +794,14 @@ class MemoryBank:
         with self._connect() as con:
             con.execute(f"DELETE FROM blocks WHERE {clause} AND label=?",
                         (*values, key))
-            con.execute(
+            cursor = con.execute(
                 "INSERT INTO blocks(principal,skill,label,kind,body,reason,"
                 "source,run_id,as_of,ts) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (self.principal, self.skill, key, block_kind, clean_body,
                  clean_reason, clean_source, candidate.run_id,
                  candidate.as_of, int(time.time())))
+            if self._captured_memory is not None:
+                self._seal_memory_row("block", con, cursor.lastrowid)
         return (0, f"{'added' if verb == 'add' else 'replaced'} core memory "
                    f"block {key!r} ({would_cost}/{self.core_tokens} tokens "
                    f"used)", "")
@@ -691,7 +821,7 @@ class MemoryBank:
                 f"SELECT id,title,body,importance,as_of,sources,run_id,ts,"
                 f"embedding FROM notes WHERE {clause} ORDER BY ts DESC, "
                 f"id DESC", values).fetchall()
-        return [row for row in rows if not floor or int(row[7] or 0) >= floor]
+        return [self._project_note_row(row) for row in rows if not floor or int(row[7] or 0) >= floor]
 
     def add_note(self, title: str, body: str, *, importance: int = 3,
                  sources: Sequence[str] = (), run_id: str = "",
@@ -704,6 +834,16 @@ class MemoryBank:
         all above everything else.  The body is capped at
         :data:`NOTE_BODY_TOKENS` and scrubbed, for the reason a block is.
         """
+        if self._capture is not None:
+            from core.runtime.capture import CaptureUnavailable
+            if (not isinstance(sources, (tuple,list)) or not all(isinstance(x,str) for x in sources)
+                    or type(importance) is not int or ts is not None and type(ts) is not int):
+                raise CaptureUnavailable()
+            raw={"title":title,"body":body,"importance":importance,"sources":list(sources),
+                 "run_id":run_id or self.run_id,"as_of":as_of,"ts":ts}
+            value=self._project_memory("note",raw,preserve=("importance","run_id","ts"),
+                texts=("title","body","run_id","as_of"))
+            title,body,importance,sources,run_id,as_of,ts=(value[key] for key in raw)
         clean_title = scrub((title or "").strip())
         clean_body = _cap(scrub((body or "").strip()), NOTE_BODY_TOKENS)
         if not clean_title or not clean_body:
@@ -726,6 +866,11 @@ class MemoryBank:
             if not cursor.rowcount:
                 return None
             note_id = cursor.lastrowid
+            if self._captured_memory is not None:
+                self._seal_memory_row("note", con, note_id)
+                row = con.execute("SELECT id,title,body,importance,as_of,sources,run_id,ts "
+                                  "FROM notes WHERE id=?", (note_id,)).fetchone()
+                return _note_of(row)
         return Note(id=note_id, title=clean_title, body=clean_body,
                     importance=rating, as_of=stamped, sources=listed,
                     run_id=run_id or self.run_id, ts=stamp)
@@ -879,12 +1024,12 @@ class MemoryBank:
             clause, values = self._where
             with self._connect() as con:
                 row = con.execute(
-                    f"SELECT id,title,body,importance,as_of,sources,run_id,ts"
+                    f"SELECT id,title,body,importance,as_of,sources,run_id,ts,embedding"
                     f" FROM notes WHERE {clause} AND id=?",
                     (*values, int(handle[1:]))).fetchone()
             if row is None:
                 return (1, "", f"no note {handle!r} in this bank.")
-            note = _note_of(row)
+            note = _note_of(self._project_note_row(row))
             return (0, f"{note.render()}\n    written during run "
                        f"{note.run_id or '(unrecorded)'}", "")
         if self.runs is None:
@@ -1042,17 +1187,27 @@ class MemoryBank:
         A client that raises is treated as no client for this call — an
         embedding endpoint being down must not stop a note being written.
         """
+        self._require_scope()
         if self._embedding_client is None or not (text or "").strip():
             return None
         try:
             import numpy as np
 
             from core.memory.memory import normalize
-            response = self._embedding_client.embeddings.create(
-                input=text[:8000], model=self._embedding_model)
-            vector = np.array(response.data[0].embedding, dtype="float32")
+            if self._capture is not None:
+                from core.runtime.embedding_capture import embedding
+                values = embedding(self._capture, self._embedding_client,
+                    text=text, model=self._embedding_model)
+            else:
+                response = self._embedding_client.embeddings.create(
+                    input=text[:8000], model=self._embedding_model)
+                values = response.data[0].embedding
+            vector = np.array(values, dtype="float32")
             return normalize(vector).tobytes()
-        except Exception:
+        except Exception as error:
+            from core.runtime.capture import CaptureUnavailable
+            if isinstance(error, CaptureUnavailable):
+                raise
             return None
 
     # ── operator surface ────────────────────────────────────────────────

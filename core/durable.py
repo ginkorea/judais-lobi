@@ -88,6 +88,7 @@ is :mod:`core.runtime.contract`'s to say.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -213,6 +214,14 @@ def atomic_write_text(path: _PathLike, text: str, *,
     directory is created here rather than at the caller, because every
     caller was creating it and one of them will forget.
     """
+    from core.runtime.capture_scope import active_capture
+    scope = active_capture()
+    if scope is not None:
+        if encoding != "utf-8":
+            from core.runtime.capture import CaptureUnavailable
+            raise CaptureUnavailable()
+        scope.budget.write(Path(path), text.encode("utf-8"))
+        return Path(path)
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     staged = ""
@@ -256,6 +265,11 @@ def fsync_append(path: _PathLike, line: str) -> Path:
     exactly what a test suite constructing a default audit logger would
     otherwise scatter through a checkout.
     """
+    from core.runtime.capture_scope import active_capture
+    scope = active_capture()
+    if scope is not None:
+        scope.budget.write(Path(path), (line + "\n").encode("utf-8"), append=True)
+        return Path(path)
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, "a", encoding="utf-8") as handle:
@@ -287,7 +301,7 @@ def runs_root(env: Optional[str] = None) -> Optional[Path]:
     return Path(value).expanduser()
 
 
-def open_run_store(env: Optional[str] = None) -> Optional["RunStore"]:
+def open_run_store(env: Optional[str] = None, *, capture: Any = None) -> Optional["RunStore"]:
     """The store a run is recorded in, or ``None`` when told not to.
 
     :func:`core.policy.audit.default_audit_logger`'s counterpart: the
@@ -296,7 +310,9 @@ def open_run_store(env: Optional[str] = None) -> Optional["RunStore"]:
     writes to.
     """
     root = runs_root(env)
-    return None if root is None else RunStore(root)
+    if root is None:
+        return None
+    return RunStore(root) if capture is None else RunStore(root, capture=capture)
 
 
 class NoSuchRun(KeyError):
@@ -396,8 +412,15 @@ class RunHold:
             return
         try:
             path = self.store.lock_path(self.run_id)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+            from core.runtime.capture_scope import active_capture
+            scope = active_capture()
+            if scope is not None:
+                scope.budget.ensure_file(path)
+                fd = os.open(str(path), os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                scope.budget.file_info(fd)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
         except OSError:                         # pragma: no cover - defensive
             return
         try:
@@ -453,9 +476,13 @@ class Run:
     last_seq: int = 0
     #: The caller's own facts.  See :data:`RunStore.CALLER_OWNED`.
     meta: Dict[str, Any] = field(default_factory=dict)
+    #: Captured-only integrity frontier, owned by the store rather than callers.
+    log_head: Optional[Dict[str, Any]] = None
 
     def to_json(self) -> Dict[str, Any]:
-        return asdict(self)
+        value=asdict(self)
+        if self.log_head is None:value.pop("log_head")
+        return value
 
 
 class RunStore:
@@ -481,9 +508,36 @@ class RunStore:
     ordering is obvious.
     """
 
-    def __init__(self, root: _PathLike) -> None:
+    def __init__(self, root: _PathLike, *, capture: Any = None) -> None:
+        from core.runtime.capture_scope import active_capture
+        scope = active_capture()
+        if scope is not None:
+            from core.runtime.capture import CaptureUnavailable
+            if (not isinstance(root, (str, Path))
+                    or capture is not None and capture is not scope.port):
+                raise CaptureUnavailable()
+            # A captured process has one host-owned run namespace. No source
+            # path supplied through an ambient CLI setting imports old history.
+            root, capture = scope.directory("runs"), scope.port
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.capture = capture
+        self.root.mkdir(mode=0o700 if capture is not None else 0o777,
+                        parents=True, exist_ok=True)
+        if capture is not None:
+            import stat
+            from core.runtime.capture import CaptureUnavailable
+            info = self.root.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077):
+                raise CaptureUnavailable()
+        self._budget = None
+        if capture is not None:
+            if scope is not None:self._budget=scope.budget
+            else:
+                from core.runtime.capture_budget import CaptureBudget
+                from core.runtime import capture_scope
+                self._budget=CaptureBudget(self.root,limit=lambda:capture_scope.MAX_NATIVE_BYTES,
+                    file_limit=lambda:capture_scope.MAX_FILE_BYTES)
         self._lock = threading.RLock()
         #: Woken on every append; followers wait on it rather than
         #: polling the filesystem to learn that something arrived.
@@ -492,6 +546,109 @@ class RunStore:
         #: Empty for a store that has never been asked to :meth:`hold`
         #: anything, and that is the store this class has always been.
         self._claimed: Dict[str, int] = {}
+
+    def _validate_namespace(self):
+        from core.runtime.capture_scope import active_capture
+        from core.runtime.capture import CaptureUnavailable
+        scope=active_capture()
+        if scope is not None and (scope.port is not self.capture or scope.budget is not self._budget):
+            raise CaptureUnavailable()
+        return scope
+
+    def project_native(self, family: str, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """Project native persistence/readback without inventing a session event.
+
+        The host may record model/tool I/O because the agent received it. Native
+        metadata and checkpoints are projected only, so internal bookkeeping is
+        not promoted into an agent-visible trace. No default=str precedes this.
+        """
+        self._validate_namespace()
+        if self.capture is None:
+            return dict(payload)
+        from core.runtime.capture import CaptureUnavailable, decode, encode
+        try:
+            raw = decode(encode(payload))
+            projected = decode(encode(self.capture.project(family, raw)))
+            if set(projected) != set(raw):
+                raise CaptureUnavailable()
+            # Native identity/frontiers are generated by this store. A masking
+            # collision must refuse rather than silently address another run.
+            for key in ("run_id", "source_run_id", "scope", "seq", "at", "created_at", "updated_at", "last_seq", "version", "log_head", "previous_sha256"):
+                if key in raw and projected.get(key) != raw[key]:
+                    raise CaptureUnavailable()
+            return projected
+        except Exception:
+            raise CaptureUnavailable() from None
+
+    @contextmanager
+    def _transaction(self):
+        """Serialize a captured run mutation/read through existing fsync locks."""
+        self._validate_namespace()
+        if self._budget is None:
+            yield
+            return
+        fault=None
+        with self._budget.guard():
+            try:yield
+            except (ValueError,RunClosed) as error:fault=error
+        if fault is not None:raise fault
+
+    def read_native_file(self, path: Path, maximum: int, *, expected_size=None) -> bytes:
+        """Use existing private-file guards; reject an unsealed tail before read."""
+        with self._transaction():
+            if self.capture is None:
+                with path.open('rb') as source:return source.read(maximum+1)
+            from core.runtime.capture_budget import read_private
+            return read_private(self._budget.root,path,maximum,
+                live=self._budget.require_live,expected_size=expected_size)
+
+    def seal_native(self, family: str, run_id: str, digest: str, *, slot: str) -> None:
+        """Bind only a host-projected digest before publishing an original."""
+        self._validate_namespace()
+        if self.capture is None:
+            return
+        from core.runtime.capture import CaptureUnavailable, decode, encode
+        try:
+            result = decode(encode(self.capture.seal(family,
+                {"run_id":run_id, "slot":slot, "sha256":digest})))
+            if result != {"sha256":digest}:
+                raise CaptureUnavailable()
+        except Exception:
+            raise CaptureUnavailable() from None
+
+    def authorize_native(self, family: str, run_id: str, digest: str, *, slot: str) -> str:
+        """Ask before opening an older original; never infer access from a hash."""
+        self._validate_namespace()
+        if self.capture is None:
+            return digest
+        from core.runtime.capture import CaptureUnavailable, decode, encode
+        try:
+            result = decode(encode(self.capture.authorize(family,
+                {"run_id":run_id, "slot":slot, "sha256":digest})))
+        except Exception:
+            raise CaptureUnavailable() from None
+        if result == {"allowed":False}:
+            raise ValueError("Prior native checkpoint unavailable; no original was read.")
+        try:
+            from datetime import datetime
+            import re
+            if (set(result)!={"allowed","sha256","expires_at"} or result["allowed"] is not True
+                    or not isinstance(result["sha256"],str) or not re.fullmatch("[0-9a-f]{64}",result["sha256"])
+                    or digest and result["sha256"]!=digest or not isinstance(result["expires_at"],str)):
+                raise CaptureUnavailable()
+            until=datetime.fromisoformat(result["expires_at"])
+            if until.tzinfo is None or until.timestamp()<=datetime.now(timezone.utc).timestamp():
+                raise CaptureUnavailable()
+            from core.runtime.capture_scope import active_capture
+            scope=active_capture()
+            if scope is not None and scope.port is not self.capture:
+                raise CaptureUnavailable()
+            previous=self._budget.deadline
+            self._budget.deadline=min(previous,until.timestamp()) if previous is not None else until.timestamp()
+            self._budget.require_live()
+            return result["sha256"]
+        except Exception:
+            raise CaptureUnavailable() from None
 
     # ── layout ──────────────────────────────────────────────────────────
 
@@ -594,7 +751,7 @@ class RunStore:
         Rewrites the metadata as it is, which moves ``updated_at`` and
         nothing else.  The heartbeat's one call; see :class:`RunHold`.
         """
-        with self._arrived:
+        with self._arrived, self._transaction():
             self._write_meta(self._read_meta(run_id))
 
     # ── the run ─────────────────────────────────────────────────────────
@@ -618,27 +775,58 @@ class RunStore:
         run = Run(run_id=run_id or new_run_id(), meta=dict(meta or {}))
         if not valid_run_id(run.run_id):
             raise NoSuchRun(run.run_id)
-        with self._lock:
-            self.directory(run.run_id).mkdir(parents=True, exist_ok=True)
-            self.log_path(run.run_id).touch()
+        with self._lock, self._transaction():
+            from core.runtime.capture_scope import active_capture
+            scope = active_capture()
+            if self.capture is not None and self.meta_path(run.run_id).exists():
+                raise ValueError("Captured run already exists.")
+            if self.capture is not None:run.log_head={"sha256":"","bytes":0}
+            if scope is not None:
+                scope.budget.ensure_directory(self.directory(run.run_id))
+                scope.budget.ensure_file(self.log_path(run.run_id))
+            else:
+                self.directory(run.run_id).mkdir(mode=0o700 if self.capture is not None else 0o777,
+                                                 parents=True, exist_ok=True)
+                self.log_path(run.run_id).touch(mode=0o600 if self.capture is not None else 0o666)
             self._write_meta(run)
         return run
 
     def _write_meta(self, run: Run) -> None:
         """Atomic replace, so a reader never sees half a record."""
         run.updated_at = now()
-        atomic_write_json(self.meta_path(run.run_id), run.to_json())
+        record = self.project_native("native.meta", run.to_json())
+        if self.capture is None:
+            atomic_write_json(self.meta_path(run.run_id), record)
+            return
+        import hashlib
+        raw = json.dumps(record, ensure_ascii=False, allow_nan=False,
+                         sort_keys=True, separators=(",", ":")).encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()
+        self.seal_native("native.meta", run.run_id, digest, slot="current")
+        atomic_write_text(self.meta_path(run.run_id), raw.decode("utf-8"))
 
     def _read_meta(self, run_id: str) -> Run:
         path = self.meta_path(run_id)
-        if not path.exists():
-            raise NoSuchRun(run_id)
-        record = json.loads(path.read_text(encoding="utf-8"))
+        if self.capture is None:
+            if not path.exists():
+                raise NoSuchRun(run_id)
+            return Run(**json.loads(path.read_text(encoding="utf-8")))
+        import hashlib
+        from core.runtime.capture import MAX_FRAME_BYTES, decode
+        digest = self.authorize_native("native.meta", run_id, "", slot="current")
+        raw = self.read_native_file(path, MAX_FRAME_BYTES)
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError("Prior native metadata unavailable.")
+        document=decode(raw)
+        self._log_head(Run(**document))
+        record = self.project_native("native.meta.read", document)
+        if record.get("run_id") != run_id:
+            raise ValueError("Prior native metadata unavailable.")
         return Run(**record)
 
     def meta(self, run_id: str) -> Run:
         """This run's record as it is on disk."""
-        with self._lock:
+        with self._lock, self._transaction():
             return self._read_meta(run_id)
 
     #: The fields a caller holding a :class:`Run` may write back.
@@ -653,7 +841,7 @@ class RunStore:
 
     def save(self, run: Run) -> Run:
         """Persist the caller's fields onto the record as it is NOW."""
-        with self._arrived:
+        with self._arrived, self._transaction():
             fresh = self._read_meta(run.run_id)
             for name in self.CALLER_OWNED:
                 setattr(fresh, name, getattr(run, name))
@@ -669,7 +857,7 @@ class RunStore:
         that would make it stale.  :meth:`save` exists for the caller
         that is already holding one.
         """
-        with self._arrived:
+        with self._arrived, self._transaction():
             fresh = self._read_meta(run_id)
             fresh.meta.update(facts)
             self._write_meta(fresh)
@@ -682,15 +870,15 @@ class RunStore:
         run's torn metadata must not make the other hundred unlistable.
         """
         found: List[Run] = []
-        with self._lock:
+        with self._lock, self._transaction():
             for entry in sorted(self.root.glob("run_*")):
+                if self.capture is not None and not re.fullmatch(r"run_[0-9]{8}T[0-9]{6}-[0-9a-f]{8}", entry.name):
+                    continue
                 if not (entry / "meta.json").exists():
                     continue
                 try:
-                    record = json.loads(
-                        (entry / "meta.json").read_text(encoding="utf-8"))
-                    found.append(Run(**record))
-                except (ValueError, OSError, TypeError):
+                    found.append(self._read_meta(entry.name))
+                except (ValueError, OSError, TypeError, NoSuchRun):
                     continue
         return sorted(found, key=lambda r: r.created_at, reverse=True)
 
@@ -731,18 +919,29 @@ class RunStore:
         stretch closed as ``incomplete``, because that ending was there
         before this process claimed the run.
         """
-        with self._arrived:
+        with self._arrived, self._transaction():
             self._refuse_second_ending(run_id, record)
             run = self._read_meta(run_id)
-            envelope = {"seq": run.last_seq + 1, "at": now(),
-                        "record": dict(record)}
-            fsync_append(self.log_path(run_id),
-                         json.dumps(envelope, ensure_ascii=False,
-                                    allow_nan=False, default=str))
-            run.last_seq = int(envelope["seq"])
+            value={"seq":run.last_seq+1,"at":now(),"record":dict(record)}
+            if self.capture is not None:
+                head=self._log_head(run)
+                value.update(run_id=run_id,previous_sha256=head["sha256"])
+            envelope=self.project_native("native.event",value)
+            if self.capture is None:
+                fsync_append(self.log_path(run_id),json.dumps(envelope,ensure_ascii=False,
+                    allow_nan=False,default=str))
+            else:
+                import hashlib
+                raw=json.dumps(envelope,ensure_ascii=False,allow_nan=False,
+                    sort_keys=True,separators=(",", ":")).encode("utf-8")
+                self._budget.write(self.log_path(run_id),raw+b"\n",append=True,
+                    expected_size=head["bytes"])
+                run.log_head={"sha256":hashlib.sha256(raw).hexdigest(),
+                    "bytes":head["bytes"]+len(raw)+1}
+            run.last_seq=int(envelope["seq"])
             self._write_meta(run)
             self._arrived.notify_all()
-            return envelope
+            return {key:envelope[key] for key in ("seq","at","record")}
 
     def _refuse_second_ending(self, run_id: str,
                               record: Mapping[str, Any]) -> None:
@@ -776,7 +975,9 @@ class RunStore:
         the fsync — and the alternative is a transcript that will not
         open again, ever.
         """
-        with self._lock:
+        with self._lock, self._transaction():
+            if self.capture is not None:
+                return self._captured_since(run_id,cursor)
             path = self.log_path(run_id)
             if not path.exists():
                 raise NoSuchRun(run_id)
@@ -791,8 +992,68 @@ class RunStore:
                     except ValueError:
                         continue
                     if int(envelope.get("seq", 0)) > cursor:
-                        out.append(envelope)
+                        out.append(self.project_native("native.event", envelope))
             return out
+
+    @staticmethod
+    def _log_head(run):
+        from core.runtime.capture_scope import MAX_FILE_BYTES
+        head=run.log_head
+        if (not isinstance(head,dict) or set(head)!={"sha256","bytes"}
+                or type(head["bytes"]) is not int or not 0<=head["bytes"]<=MAX_FILE_BYTES
+                or not isinstance(head["sha256"],str) or type(run.last_seq) is not int or run.last_seq<0
+                or run.last_seq==0 and head!={"sha256":"","bytes":0}
+                or run.last_seq>0 and (head["bytes"]==0 or not re.fullmatch("[0-9a-f]{64}",head["sha256"]))):
+            raise ValueError("Prior native transcript unavailable.")
+        return head
+
+    def _captured_since(self,run_id,cursor,*,project=True):
+        import hashlib
+        from core.runtime.capture import decode
+        from core.runtime.capture_scope import MAX_FILE_BYTES
+        if type(cursor) is not int:raise ValueError("Invalid transcript cursor.")
+        run=self._read_meta(run_id)  # Current canonical authority before log open.
+        head=self._log_head(run)
+        raw=self.read_native_file(self.log_path(run_id),MAX_FILE_BYTES,expected_size=head["bytes"])
+        previous="";seq=0;selected=[]
+        for line in raw.splitlines(keepends=True):
+            if not line.endswith(b"\n"):raise ValueError("Prior native transcript unavailable.")
+            body=line[:-1];envelope=decode(body)
+            if (set(envelope)!={"seq","at","record","run_id","previous_sha256"}
+                    or envelope["run_id"]!=run_id or type(envelope["seq"]) is not int
+                    or envelope["seq"]!=seq+1 or envelope["previous_sha256"]!=previous
+                    or not isinstance(envelope["record"],dict)
+                    or json.dumps(envelope,ensure_ascii=False,allow_nan=False,sort_keys=True,
+                        separators=(",", ":")).encode("utf-8")!=body):
+                raise ValueError("Prior native transcript unavailable.")
+            seq+=1;previous=hashlib.sha256(body).hexdigest()
+            if seq>cursor:selected.append(envelope)
+        if seq!=run.last_seq or previous!=head["sha256"]:
+            raise ValueError("Prior native transcript unavailable.")
+        # No unverified frame reaches either projection or a consumer.
+        return [self._public_native_event(value) for value in selected] if project else selected
+
+    def _public_native_event(self,envelope):
+        clean=self.project_native("native.event.read",envelope)
+        return {key:clean[key] for key in ("seq","at","record")}
+
+    def _captured_follow(self,run_id,cursor,stop,poll_s):
+        while stop is None or not stop.is_set():
+            with self._lock,self._transaction():
+                batch=self._captured_since(run_id,cursor,project=False)
+            for envelope in batch:
+                if stop is not None and stop.is_set():return
+                with self._lock,self._transaction():
+                    # A cached, verified batch is not a cached permission or mask.
+                    self._read_meta(run_id)
+                    current=self._public_native_event(envelope)
+                cursor=current["seq"]
+                yield current
+            if batch:continue
+            with self._arrived:
+                if stop is not None and stop.is_set():return
+                self._arrived.wait(poll_s)
+            yield None
 
     def records(self, run_id: str, cursor: int = 0) -> List[Dict[str, Any]]:
         """:meth:`since`, unwrapped — the records as they were emitted.
@@ -817,6 +1078,9 @@ class RunStore:
         Ends when *stop* is set.  Without one it never ends, which is
         correct for a subscriber the caller drives and closes.
         """
+        if self.capture is not None:
+            yield from self._captured_follow(run_id,cursor,stop,poll_s)
+            return
         for envelope in self.since(run_id, cursor):
             cursor = max(cursor, int(envelope.get("seq", 0)))
             yield envelope

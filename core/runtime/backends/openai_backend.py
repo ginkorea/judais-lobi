@@ -102,6 +102,7 @@ class OpenAIBackend(Backend):
         except Exception as exc:
             self.report_failure(exc, model=model)
             raise
+        self.report_response_model(getattr(result, "model", None))
         self.report_state(state.LOADED,
                           model=str(getattr(result, "model", "") or model))
         self.last_usage = Usage.from_payload(getattr(result, "usage", None))
@@ -141,6 +142,7 @@ class OpenAIBackend(Backend):
         arrived = False
         try:
             for chunk in chunks:
+                self.report_response_model(getattr(chunk, "model", None))
                 if not arrived:
                     # The first frame is the provider answering. Said here
                     # rather than where the stream was opened, because the

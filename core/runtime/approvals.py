@@ -272,6 +272,10 @@ class ApprovalStore:
         # Disabling is :func:`default_approval_store`'s answer, and it says so
         # by returning nothing at all.
         self.root = Path(root) if root else approvals_root("")
+        from core.runtime.capture_scope import active_capture
+        self._capture = active_capture()
+        if self._capture is not None:
+            self.root = self._capture.directory("approvals")
         self._lock = threading.RLock()
 
     # ── addressing ──────────────────────────────────────────────────────
@@ -286,21 +290,42 @@ class ApprovalStore:
         (``ap_`` and hex), so anything else is not a name this store ever
         wrote and the honest answer is that there is no such approval.
         """
+        if self._capture is not None and not isinstance(approval_id, str):
+            from core.runtime.capture import CaptureUnavailable
+            raise CaptureUnavailable()
         name = str(approval_id or "")
         if (not name.startswith(_ID_PREFIX)
                 or len(name) <= len(_ID_PREFIX)
                 or not name[len(_ID_PREFIX):].isalnum()):
+            if self._capture is not None:
+                from core.runtime.capture import CaptureUnavailable
+                raise CaptureUnavailable()
             raise NoSuchApproval(
                 f"{approval_id!r} is not an approval id this store wrote "
                 f"(they look like {_ID_PREFIX}0f3c…)")
         return self.root / f"{name}.json"
 
+    def _project(self, body: dict) -> dict:
+        # A masked approval argument would authorize a different call. Refuse
+        # before persistence/use instead of silently changing what was asked.
+        return self._capture.project("native.approval", body, preserve=(
+            "approval_id", "tool", "arguments", "run_id", "state",
+            "requested_at", "decided_at", "spent_at"))
+
     def _read(self, path: Path) -> Approval:
-        body = json.loads(path.read_text(encoding="utf-8"))
+        if self._capture is not None:
+            from core.runtime.capture import decode
+            body = self._project(decode(self._capture.read(path)))
+        else:
+            body = json.loads(path.read_text(encoding="utf-8"))
         body.pop("why_gated", None)
         return Approval(**body)
 
     def _write(self, approval: Approval) -> None:
+        if self._capture is not None:
+            self._capture.atomic(self._path(approval.approval_id),
+                                 self._project(approval.as_record()))
+            return
         atomic_write_json(self._path(approval.approval_id),
                            approval.as_record())
 
@@ -317,6 +342,12 @@ class ApprovalStore:
         reached for under a deadline and is exactly how a gate stops being
         one.
         """
+        if self._capture is not None:
+            from core.runtime.capture import CaptureUnavailable, decode, encode
+            if (any(not isinstance(value, str) for value in (tool, objective, run_id, reason))
+                    or arguments is not None and not isinstance(arguments, Mapping)):
+                raise CaptureUnavailable()
+            decode(encode({"arguments": dict(arguments or {})}))
         approval = Approval(
             approval_id=_ID_PREFIX + uuid.uuid4().hex[:16],
             tool=str(tool),
@@ -358,6 +389,11 @@ class ApprovalStore:
         platform supplies the person; core supplies the record with room for
         them and the refusal when the room is left empty.
         """
+        if self._capture is not None:
+            from core.runtime.capture import CaptureUnavailable
+            if (not isinstance(decided_by, str) or not isinstance(note, str)
+                    or type(approve) is not bool):
+                raise CaptureUnavailable()
         who = str(decided_by or "").strip()
         if not who:
             raise NoDecider(

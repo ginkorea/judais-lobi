@@ -656,6 +656,7 @@ class AnthropicBackend(Backend):
             # one table — a 429 is a queue and not a broken request.
             self.report_failure(exc, model=str(body.get("model") or ""))
             raise
+        self.report_response_model(attr_or_key(result, "model"))
         self.report_state(state.LOADED,
                           model=str(attr_or_key(result, "model")
                                     or body.get("model") or ""))
@@ -723,6 +724,7 @@ class AnthropicBackend(Backend):
                                   or body.get("model") or ""))
 
                 if kind == "message_start":
+                    self.report_response_model(attr_or_key(attr_or_key(event, "message"), "model"))
                     self._merge_usage(
                         seen, attr_or_key(attr_or_key(event, "message"), "usage"))
                     continue

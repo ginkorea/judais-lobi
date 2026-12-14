@@ -990,6 +990,12 @@ def _run_meta_flags(args) -> dict:
                  else getattr(args, flag, None))
         if value in (None, "", False, []):
             continue
+        # argparse owns these Path positions. Normalize them at this typed
+        # boundary, before strict capture serialization, never with default=str.
+        if flag == "skill":
+            value = [os.fspath(item) if isinstance(item, Path) else item for item in value]
+        elif flag == "history" and isinstance(value, Path):
+            value = os.fspath(value)
         given[flag] = value
     return given
 
@@ -1180,13 +1186,64 @@ def _run_mission(elf, args, name, style):
     import traceback
 
     from core.redact import scrub
+    from core.runtime.capture import CaptureUnavailable, SocketCapture
 
+    capture = None
+    owned = False
     try:
+        if getattr(args, "capture", ""):
+            capture = getattr(args, "_session_capture", None)
+            if capture is None:
+                try:
+                    capture = SocketCapture(args.capture)
+                except CaptureUnavailable:
+                    raise SystemExit("--capture: the required host channel is unavailable") from None
+                owned = True
+                args._session_capture = capture
+        if owned:
+            from core.runtime.capture_scope import bind_capture
+            with bind_capture(capture, getattr(args, "capture_root", ""),
+                              expires_at=getattr(args, "capture_until", None)):
+                return _mission(elf, args, name, style)
         return _mission(elf, args, name, style)
     except Exception:
         sys.stderr.write(scrub(traceback.format_exc()))
         sys.stderr.flush()
         raise SystemExit(1)
+    finally:
+        if owned and capture is not None:
+            capture.close()
+            if getattr(args, "_session_capture", None) is capture:
+                del args._session_capture
+
+
+def _captured_mission(AgentClass, args):
+    """Bind required capture before constructing any native producer/client.
+
+    The outer CLI owns the channel. _run_mission also supports an explicit
+    library caller, but must neither replace nor close this already-bound port.
+    """
+    from core.runtime.capture import CaptureUnavailable, SocketCapture
+    from core.runtime.capture_scope import bind_capture
+    capture = None
+    try:
+        capture = SocketCapture(args.capture)
+        with bind_capture(capture, args.capture_root, expires_at=getattr(args, "capture_until", None)):
+            args._session_capture = capture
+            elf, name = _build_agent(AgentClass, args)
+            style = getattr(elf, "text_color", "cyan")
+            return _run_mission(elf, args, name, style)
+    except SystemExit as refusal:
+        if isinstance(refusal.code, str):
+            raise SystemExit("The required captured mission did not start; check the host channel and governed namespace.") from None
+        raise
+    except Exception:
+        raise SystemExit("The required captured mission could not start; no diagnostic content is disclosed.") from None
+    finally:
+        if capture is not None:
+            capture.close()
+            if getattr(args, "_session_capture", None) is capture:
+                del args._session_capture
 
 
 def _reconcile_approvals(approvals, orphaned):
@@ -1361,7 +1418,10 @@ def _mission(elf, args, name, style):
     # important announcement, because keeping no transcript is a decision
     # (JUDAIS_LOBI_RUNS=off) and not a thing to discover later from an empty
     # directory.
-    run_store = open_run_store()
+    capture = getattr(args, "_session_capture", None)
+    run_store = open_run_store() if capture is None else open_run_store(capture=capture)
+    if getattr(args, "_session_capture", None) is not None and run_store is None:
+        raise SystemExit("--capture requires the existing durable run store")
     task_context = _task_context(args)
     if task_context is not None and task_context.scope is not None and run_store is None:
         raise SystemExit("scoped task handoff requires a durable JUDAIS_LOBI_RUNS store")
@@ -1859,7 +1919,8 @@ def _mission(elf, args, name, style):
     if run_store is not None and run_id:
         recorder = Recorder(run_store, run_id, side=lambda: (
             getattr(side, "last_usage", None),
-            list(getattr(side, "last_tool_calls", []) or [])))
+            list(getattr(side, "last_tool_calls", []) or [])),
+            capture=getattr(args, "_session_capture", None))
         mission_ask = recorder.wrap(mission_ask, kind="mission")
         plain_ask = recorder.wrap(plain_ask, kind="plain")
         bus = recorder.bus(bus)
@@ -3022,6 +3083,13 @@ def _main(AgentClass):
     # `add_argument` time, so every chat turn and every mission on this
     # entry point would pay a metadata lookup to print a line nobody asked
     # for.
+    parser.add_argument("--capture", default="", metavar="fd:N",
+                        help="required governed host capture over an inherited Unix socket; "
+                             "model/tool calls wait for durable acknowledgement; mission only")
+    parser.add_argument("--capture-root", default="", metavar="DIRECTORY",
+                        help="host-owned private native namespace; required with --capture")
+    parser.add_argument("--capture-until", default="", metavar="UTC",
+                        help="host-owned absolute retention deadline; required with --capture")
     parser.add_argument("--version", action="store_true",
                         help="print the installed judais-lobi version and "
                              "exit; says so plainly when this is an "
@@ -3562,6 +3630,12 @@ def _main(AgentClass):
             "--resume and --replay are two different things to do with one "
             "recording: resume CONTINUES it against a live model, replay "
             "RE-RUNS it from the recorded replies. Pass one.")
+    if args.capture and not (args.mission or args.campaign or args.campaign_plan):
+        parser.error("--capture is a mission host channel; pass --mission")
+    if len({bool(args.capture),bool(args.capture_root),bool(args.capture_until)}) != 1:
+        parser.error("--capture, --capture-root and --capture-until are required together")
+    if args.capture and (args.approve or args.refuse):
+        parser.error("captured mission approvals arrive through the verified host control channel")
     os.environ.setdefault("COQUI_TTS_LOG_LEVEL", "ERROR")
 
     # BEFORE the agent is built, and before anything reads `message`.
@@ -3590,6 +3664,9 @@ def _main(AgentClass):
             "<run-id>` from the run it re-runs, `--campaign-plan <file>` "
             "takes it from the plan, and --approve/--refuse answer a gate "
             "rather than ask anything.")
+
+    if args.capture:
+        return _captured_mission(AgentClass, args)
 
     print(f"{GREEN}👤 You: {args.message}{RESET}")
 

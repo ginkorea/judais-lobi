@@ -253,6 +253,7 @@ class MistralBackend(Backend):
         res = self._post(body)
         self._raise_for_status(res)
         payload = res.json() or {}
+        self.report_response_model(payload.get("model"))
         # The provider answered: whatever was waited for is over. The id
         # is the provider's own, which is not always the one that was
         # sent — an alias resolves to a dated model.
@@ -313,6 +314,7 @@ class MistralBackend(Backend):
                 # the last one to carry counts wins. Read BEFORE the
                 # yield: a consumer that stops on the frame that happened
                 # to carry the counts still leaves them behind.
+                self.report_response_model(chunk.get("model"))
                 found = Usage.from_payload(chunk.get("usage"))
                 if found is not None:
                     seen = found

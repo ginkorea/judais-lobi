@@ -33,6 +33,7 @@ class ToolResult:
     tool_name: str
     granted_scopes: List[str] = field(default_factory=list)
     evidence: Optional[str] = None
+    capture_source: Optional[Any] = field(default=None, repr=False, compare=False)
 
 
 class ToolBus:
@@ -354,6 +355,7 @@ class ToolBus:
                     stderr=str(err),
                     tool_name=tool_name,
                     granted_scopes=list(scopes_to_check),
+                    capture_source=getattr(result, "capture_source", None),
                     evidence=(str(result[3]) if len(result) == 4 and result[3]
                               else None),
                 )

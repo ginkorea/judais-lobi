@@ -140,6 +140,13 @@ class AuditLogger:
         # :func:`default_audit_logger`'s answer, and it says so by returning
         # nothing at all.
         self._path = Path(path) if path else audit_path("")
+        from core.runtime.capture_scope import active_capture
+        self._capture = active_capture()
+        if self._capture is not None:
+            # A caller's former shared/default path is a logical label only.
+            # Required capture never imports or writes that old audit file.
+            self._path = self._capture.file("audit", str(self._path), ".jsonl")
+
 
     @property
     def path(self) -> Path:
@@ -165,15 +172,61 @@ class AuditLogger:
         ``fsync`` costs a syscall per dispatch — a dispatch that already
         cost a subprocess or a round trip to a server.
         """
+        self._require_scope()
         data = entry.model_dump()
-        data["detail"] = self._redact(data.get("detail", ""))
         data["timestamp"] = data["timestamp"].isoformat()
+        if self._capture is not None:
+            from core.runtime.captured_log import CapturedLog
+            CapturedLog(self._capture,self._path,"audit").append(self._project(data))
+            return
+        data["detail"] = self._redact(data.get("detail", ""))
         fsync_append(self._path, json.dumps(data, default=str))
+
+    def _project(self, data: dict, *, restore=False) -> dict:
+        from core.runtime.capture import CaptureUnavailable, decode
+        preserve=("timestamp", "event_type", "tool_name", "action", "scopes", "verdict",
+                  "detail_encoding","arguments_json")
+        if restore:
+            if (not isinstance(data.get("detail_encoding"),str) or data["detail_encoding"] not in {"text","json"}
+                    or type(data.get("arguments_json")) is not bool):raise CaptureUnavailable()
+            projected=self._capture.project("native.audit",data,preserve=preserve)
+            structured=projected.pop("detail_encoding")=="json"
+            argument_json=projected.pop("arguments_json")
+            if argument_json:
+                if not isinstance(projected.get("detail"),dict):raise CaptureUnavailable()
+                projected["detail"]["arguments"]=json.dumps(projected["detail"]["arguments"],
+                    ensure_ascii=False,allow_nan=False,separators=(",",":"))
+            if structured:
+                projected["detail"]=json.dumps(projected["detail"],ensure_ascii=False,
+                    allow_nan=False,separators=(",",":"))
+            elif not isinstance(projected.get("detail"),str):raise CaptureUnavailable()
+            return projected
+        detail = data.get("detail", "")
+        if not isinstance(detail,str):raise CaptureUnavailable()
+        structured=detail.lstrip().startswith(("{","["));argument_json=False
+        if structured:
+            detail=decode(b'{"value":'+detail.encode("utf-8")+b'}')["value"]
+            arguments=detail.get("arguments") if isinstance(detail,dict) else None
+            if isinstance(arguments,str) and arguments.lstrip().startswith(("{","[")):
+                detail["arguments"]=decode(b'{"value":'+arguments.encode("utf-8")+b'}')["value"]
+                argument_json=True
+        return self._capture.project("native.audit",{**data,"detail":detail,
+            "detail_encoding":"json" if structured else "text","arguments_json":argument_json},
+            preserve=preserve)
+
+    def _require_scope(self):
+        from core.runtime.capture_scope import active_capture
+        from core.runtime.capture import CaptureUnavailable
+        if active_capture() is not self._capture:raise CaptureUnavailable()
 
     def tail(self, n: int = 20) -> List[dict]:
         """Read the last *n* entries from the audit log."""
+        self._require_scope()
         if not self._path.exists():
             return []
+        if self._capture is not None:
+            from core.runtime.captured_log import CapturedLog
+            return [self._project(row,restore=True) for row in CapturedLog(self._capture,self._path,"audit").records(tail=n)]
         lines = self._path.read_text(encoding="utf-8").strip().splitlines()
         entries = []
         for line in lines[-n:]:

@@ -38,6 +38,8 @@ class Agent:
         root=None,
     ):
         self._config = config
+        from core.runtime.capture_scope import active_capture, MissionBootstrapMemory
+        capture = active_capture()
 
         # ``env_path`` is also the execution environment handed to the Python
         # and install tools. Existing JudAIs and Lobi installations therefore
@@ -46,7 +48,7 @@ class Agent:
         # too for backwards compatibility with custom personalities.
         env_path = Path(config.env_path).expanduser()
         env_file = env_path / ".elf_env" if env_path.is_dir() else env_path
-        if env_file.is_file():
+        if capture is None and env_file.is_file():
             load_dotenv(dotenv_path=env_file, override=True)
 
         # --- Provider resolution ---
@@ -70,9 +72,9 @@ class Agent:
             personality_provider=config.default_provider,
             served=lambda: getattr(self.client, "default_model", ""),
         )
-        self.memory = memory if memory is not None else UnifiedMemory(
-            Path.home() / f".{self.personality}_memory.db"
-        )
+        self.memory = (memory if memory is not None else MissionBootstrapMemory()
+                       if capture is not None else UnifiedMemory(
+                           Path.home() / f".{self.personality}_memory.db"))
         # `root` is the one directory this agent's in-process tools may
         # touch, and it is `None` for chat — see `core.tools.root`. Handed
         # through rather than decided here: whether this process is a

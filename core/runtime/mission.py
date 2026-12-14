@@ -205,8 +205,14 @@ def persist_record(store: Optional[RunStore], run_id: str,
     try:
         store.append(run_id, record)
     except RunClosed as exc:
+        if getattr(store, "capture", None) is not None:
+            from core.runtime.capture import CaptureUnavailable
+            raise CaptureUnavailable() from None
         print(f"[run] {exc}", file=sys.stderr)
     except Exception:                           # pragma: no cover - defensive
+        if getattr(store, "capture", None) is not None:
+            from core.runtime.capture import CaptureUnavailable
+            raise CaptureUnavailable() from None
         pass
 
 

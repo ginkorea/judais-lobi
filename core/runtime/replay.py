@@ -150,7 +150,9 @@ can itself be replayed.
 from __future__ import annotations
 
 import json
+import re
 import threading
+import uuid
 from dataclasses import dataclass, field
 from typing import (
     Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional,
@@ -160,6 +162,7 @@ from typing import (
 from core.durable import NoSuchRun, Run, RunStore, fsync_append, now
 from core.redact import scrub_secrets
 from core.runtime.answer_stream import AnswerStream
+from core.runtime.capture import CapturePort, CaptureUnavailable, capture_invocation, decode as capture_decode, encode as capture_encode
 from core.runtime.backends.base import Usage
 from core.runtime.contract import MISSION_STARTED
 
@@ -318,6 +321,61 @@ def _read_log(path: Any) -> List[Dict[str, Any]]:
 # ── the recorder ─────────────────────────────────────────────────────────────
 
 
+class _CapturedRecording:
+    """Current canonical I/O readback; local JSONL files are never a fallback."""
+    def __init__(self,store,run_id,port):
+        self.store,self.run_id,self.port=store,run_id,port
+
+    def read(self,kind,*,after="",item=""):
+        from datetime import datetime,timezone
+        from core.runtime.capture_scope import active_capture
+        self.store._validate_namespace()
+        scope=active_capture()
+        if scope is not None and scope.port is not self.port:raise CaptureUnavailable()
+        try:
+            answer=capture_decode(capture_encode(self.port.read("native.recording",
+                {"run_id":self.run_id,"kind":kind,"after":after,"item":item})))
+        except Exception:raise CaptureUnavailable() from None
+        if answer=={"unavailable":True}:raise ReplayRefused("Recorded I/O is unavailable under current source policy.")
+        try:
+            if set(answer)!={"value","expires_at"} or not isinstance(answer["expires_at"],str):raise ValueError
+            until=datetime.fromisoformat(answer["expires_at"])
+            if until.tzinfo is None or until.timestamp()<=datetime.now(timezone.utc).timestamp():raise ValueError
+            budget=scope.budget if scope is not None else self.store._budget
+            if budget is not None:
+                old=budget.deadline;budget.deadline=min(old,until.timestamp()) if old is not None else until.timestamp()
+                budget.require_live()
+            value=answer["value"]
+            if value is not None:
+                if (not isinstance(value,dict) or value.get("run_id")!=self.run_id
+                        or not isinstance(value.get("capture_id"),str)
+                        or re.fullmatch("[0-9a-f]{32}",value["capture_id"]) is None
+                        or item and value["capture_id"]!=item
+                        or type(value.get("call")) is not int or value["call"]<0):raise ValueError
+            return value
+        except Exception:raise CaptureUnavailable() from None
+
+    def iter(self,kind):
+        from core.runtime.capture_scope import MAX_FILE_BYTES
+        seen=set();after="";size=0
+        while True:
+            value=self.read(kind,after=after)
+            if value is None:return
+            after=value["capture_id"]
+            if after in seen or len(seen)>=100000:raise CaptureUnavailable()
+            size+=len(capture_encode(value))+1
+            if size>MAX_FILE_BYTES:raise CaptureUnavailable()
+            seen.add(after);yield value
+
+    def all(self,kind):
+        return list(self.iter(kind))
+
+    def refresh(self,kind,value):
+        current=self.read(kind,item=value["capture_id"])
+        if current is None:raise ReplayRefused("Recorded I/O is unavailable under current source policy.")
+        return current
+
+
 class Recorder:
     """Writes ``model.jsonl`` and ``tools.jsonl`` for one run.
 
@@ -346,15 +404,24 @@ class Recorder:
     """
 
     def __init__(self, store: RunStore, run_id: str, *,
-                 side: Optional[Callable[[], Tuple[Any, Any]]] = None) -> None:
+                 side: Optional[Callable[[], Tuple[Any, Any]]] = None,
+                 capture: Optional[CapturePort] = None) -> None:
         directory = store.directory(run_id)
         self.run_id = run_id
         self.model_path = directory / MODEL_LOG
         self.tools_path = directory / TOOL_LOG
         self._side = side or (lambda: (None, []))
+        from core.runtime.capture_scope import active_capture
+        scope=active_capture()
+        self.capture = capture or (scope.port if scope is not None else store.capture)
+        store._validate_namespace()
         self._lock = threading.Lock()
-        self._calls = _highest_call(self.model_path)
-        self._dispatches = _highest_call(self.tools_path)
+        self._source=_CapturedRecording(store,run_id,self.capture) if self.capture is not None else None
+        self._calls = (max((v["call"] for v in self._source.iter("model")),default=0)
+                       if self._source is not None else _highest_call(self.model_path))
+        self._dispatches = (max((v["call"] for v in self._source.iter("tools")),default=0)
+                            if self._source is not None else _highest_call(self.tools_path))
+        self._input_receipts = {}
 
     # ── the model ───────────────────────────────────────────────────────
 
@@ -379,27 +446,46 @@ class Recorder:
         """
         def recorded(messages: Sequence[Dict[str, Any]], **extra: Any) -> Any:
             request = {"messages": [dict(m) for m in messages],
-                       "extra": _jsonable(dict(extra))}
-            got = ask(messages, **extra)
+                       "extra": dict(extra) if self.capture is not None else _jsonable(dict(extra))}
+            capture_id = ""
+            if self.capture is not None:
+                # Snapshot BEFORE the backend may mutate nested caller objects.
+                request = capture_decode(capture_encode(request))
+                capture_id = uuid.uuid4().hex
+                self._captured("model.request", {"capture_id": capture_id,
+                    "at": now(), "kind": kind, "request": request})
+            try:
+                got = ask(messages, **extra)
+            except Exception:
+                self._captured("model.failed", {"capture_id": capture_id,
+                    "at": now(), "kind": kind, "outcome": "failed"})
+                raise
             if isinstance(got, str) or got is None or not hasattr(got, "__iter__"):
-                self.model_call(kind, request, str(got or ""))
+                if self.capture is not None and got is not None and not isinstance(got, str):
+                    raise CaptureUnavailable()
+                self.model_call(kind, request, str(got or ""), capture_id=capture_id)
                 return got
-            return self._tee(kind, request, got)
+            return self._tee(kind, request, got, capture_id=capture_id)
 
         return recorded
 
     def _tee(self, kind: str, request: Dict[str, Any],
-             chunks: Iterable[Any]) -> Iterator[Any]:
+             chunks: Iterable[Any], *, capture_id: str = "") -> Iterator[Any]:
         stream = AnswerStream(lambda _text: None, native=True)
+        complete = False
         try:
             for chunk in chunks:
+                if self.capture is not None:
+                    self._captured("model.frame", {"capture_id": capture_id,
+                        "at": now(), "kind": kind, "frame": _capture_frame(chunk)})
                 stream.feed(chunk)
                 yield chunk
+            complete = True
         finally:
-            self.model_call(kind, request, stream.close())
+            self.model_call(kind, request, stream.close(), capture_id=capture_id, complete=complete)
 
     def model_call(self, kind: str, request: Dict[str, Any],
-                   content: str) -> Dict[str, Any]:
+                   content: str, *, capture_id: str = "", complete: bool = True) -> Dict[str, Any]:
         """Write one ``model.jsonl`` line and hand it back.
 
         The side channels are read **here**, after the call and before the
@@ -437,10 +523,20 @@ class Recorder:
                 "request": request,
                 "reply": {
                     "content": content,
-                    "tool_calls": _jsonable(list(tool_calls or [])),
+                    "tool_calls": (list(tool_calls or []) if self.capture is not None
+                                   else _jsonable(list(tool_calls or []))),
                     "usage": _usage_payload(usage),
                 },
             }
+            if self.capture is not None:
+                record["capture_id"] = capture_id
+                record["complete"] = complete
+                # Read the call-local channel only. A shared backend's last
+                # metadata may already belong to a gathered sibling.
+                record["response_identity"] = (slot.metadata.response_identity()
+                    if slot is not None and slot.metadata is not None else
+                    {"schema":"judais.response-model/1", "state":"missing", "model":None})
+                record = self._captured("model.reply", record)
             fsync_append(self.model_path,
                          canonical(without_credentials(record)))
         return record
@@ -468,15 +564,17 @@ class Recorder:
             except Exception:                   # pragma: no cover - defensive
                 continue
             if isinstance(info, dict) and "error" not in info:
-                described.append(_jsonable(dict(info)))
+                described.append(dict(info) if self.capture is not None else _jsonable(dict(info)))
         record = {"call": CATALOGUE_CALL, "at": now(), "catalogue": described}
+        if self.capture is not None:record["capture_id"]=uuid.uuid4().hex
+        record = self._captured("tool.catalogue", record)
         with self._lock:
             fsync_append(self.tools_path,
                          canonical(without_credentials(record)))
         return record
 
     def dispatch(self, tool: str, arguments: Dict[str, Any],
-                 result: Any) -> Dict[str, Any]:
+                 result: Any, *, capture_id: str = "") -> Dict[str, Any]:
         """Write one dispatch and hand the line back.
 
         ``structured`` is :attr:`~core.tools.bus.ToolResult.evidence`,
@@ -487,23 +585,106 @@ class Recorder:
         payload and not a rendering of it; the string is kept when it is
         not JSON, because a tool is entitled to put anything there.
         """
+        result_payload = (_capture_tool_result(result) if self.capture is not None else {
+            "exit_code": int(getattr(result, "exit_code", -1)),
+            "stdout": str(getattr(result, "stdout", "") or ""),
+            "stderr": str(getattr(result, "stderr", "") or ""),
+            "structured": _structured(getattr(result, "evidence", None)),
+        })
         with self._lock:
             self._dispatches += 1
             record = {
                 "call": self._dispatches,
                 "at": now(),
                 "tool": tool,
-                "arguments": _jsonable(arguments),
-                "result": {
-                    "exit_code": int(getattr(result, "exit_code", -1)),
-                    "stdout": str(getattr(result, "stdout", "") or ""),
-                    "stderr": str(getattr(result, "stderr", "") or ""),
-                    "structured": _structured(getattr(result, "evidence", None)),
-                },
+                "arguments": arguments if self.capture is not None else _jsonable(arguments),
+                "result": result_payload,
             }
+            if self.capture is not None:
+                record["capture_id"] = capture_id
+                source = getattr(result, "capture_source", None)
+                if source is not None:
+                    record["delivery"] = source
+                record = self._captured("tool.reply", record)
             fsync_append(self.tools_path,
                          canonical(without_credentials(record)))
         return record
+
+    def _captured(self, family: str, record: Dict[str, Any]) -> Dict[str, Any]:
+        if self.capture is None:
+            return record
+        try:
+            from core.runtime.capture import MAX_RECORD_BYTES
+            self._source.store._validate_namespace()
+            raw=capture_decode(capture_encode({**record,"run_id":self.run_id}))
+            if len(capture_encode(raw))>MAX_RECORD_BYTES:raise CaptureUnavailable()
+            projected = self.capture.record(family,raw)
+            value=capture_decode(capture_encode(projected))
+            if value.get("run_id")!=self.run_id or value.get("capture_id")!=raw.get("capture_id"):
+                raise CaptureUnavailable()
+            return value
+        except Exception:
+            raise CaptureUnavailable() from None
+
+    def tool_requested(self, tool: str, arguments: Dict[str, Any]) -> str:
+        if self.capture is None:
+            return ""
+        capture_id = uuid.uuid4().hex
+        ack = self._captured("tool.request", {"capture_id": capture_id, "at": now(),
+                                      "tool": tool, "arguments": arguments})
+        if "_input_receipt" in ack:
+            self._input_receipts[capture_id] = ack["_input_receipt"]
+        return capture_id
+
+
+def _capture_tool_result(result: Any) -> Dict[str, Any]:
+    try:
+        # Do not stringify an unknown object and erase its credential-key structure.
+        code = getattr(result, "exit_code", -1)
+        stdout = getattr(result, "stdout", "") or ""
+        stderr = getattr(result, "stderr", "") or ""
+        evidence = getattr(result, "evidence", None)
+        if type(code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
+            raise CaptureUnavailable()
+        if isinstance(evidence, str):
+            try:
+                evidence = json.loads(evidence)
+            except ValueError:
+                pass
+        return capture_decode(capture_encode({"exit_code": code, "stdout": stdout,
+                                             "stderr": stderr, "structured": evidence}))
+    except Exception:
+        raise CaptureUnavailable() from None
+
+
+def _capture_frame(chunk: Any) -> Dict[str, Any]:
+    """Progress facts only; content is projected whole in ``model.reply``.
+
+    Individually projected token fragments can reconstruct a sensitive name or
+    credential after concatenation. Do not offer raw content or tool-argument
+    fragments as independently durable values. The existing finally block
+    captures the complete available reply (including partial interruption) and
+    backend tool-call side channels before the loop can use the finished call.
+    A hard kill leaves a requested/incomplete call, never a fabricated answer.
+    """
+    from core.runtime.backends.base import attr_or_key
+    choices = attr_or_key(chunk, "choices")
+    shaped = []
+    for choice in choices if isinstance(choices, (list, tuple)) else ():
+        delta = attr_or_key(choice, "delta")
+        if delta is None:
+            continue
+        content = attr_or_key(delta, "content")
+        calls = attr_or_key(delta, "tool_calls")
+        if (content is not None and not isinstance(content, str)
+                or calls is not None and not isinstance(calls, (list, tuple))):
+            raise CaptureUnavailable()
+        try:
+            size = len((content or "").encode("utf-8"))
+        except Exception:
+            raise CaptureUnavailable() from None
+        shaped.append({"content_bytes": size, "tool_call_fragments": len(calls or ())})
+    return capture_decode(capture_encode({"choices": shaped}))
 
 
 def _structured(evidence: Any) -> Any:
@@ -578,16 +759,25 @@ class RecordingBus(_Proxy):
                  action: Optional[str] = None,
                  deadline_s: Optional[float] = None,
                  **kwargs: Any) -> Any:
-        result = object.__getattribute__(self, "_bus").dispatch(
-            tool_name, *args, action=action, deadline_s=deadline_s, **kwargs)
+        arguments = _arguments(args, kwargs, action)
+        if self._recorder.capture is not None:
+            arguments = capture_decode(capture_encode(arguments))
+        capture_id = self._recorder.tool_requested(tool_name, arguments)
         try:
-            self._recorder.dispatch(
-                tool_name, _arguments(args, kwargs, action), result)
+            with capture_invocation(capture_id, self._recorder._input_receipts.pop(capture_id, None)):
+                result = object.__getattribute__(self, "_bus").dispatch(
+                    tool_name, *args, action=action, deadline_s=deadline_s, **kwargs)
+        except Exception:
+            self._recorder._captured("tool.failed", {"capture_id": capture_id,
+                "at": now(), "tool": tool_name, "outcome": "failed"})
+            raise
+        try:
+            self._recorder.dispatch(tool_name, arguments, result, capture_id=capture_id)
         except Exception:                       # pragma: no cover - defensive
-            # A recording that could not be written must not cost a tool
-            # call, for the reason `ToolBus._log_audit` swallows its own:
-            # the thing being recorded is more important than the record.
-            pass
+            if self._recorder.capture is not None:
+                # Never deliver an unsaved result or retry an executed tool.
+                raise CaptureUnavailable() from None
+            pass  # Preserve legacy best-effort recording when not configured.
         return result
 
 
@@ -660,6 +850,8 @@ class Recording:
     max_steps: int = 0
     #: Which plane the replay will use — see :data:`REPLAY_TOOLS`.
     tools: str = TOOLS_RECORDED
+    source: Any = field(default=None,repr=False)
+    source_catalogue: Any = field(default=None,repr=False)
 
     @property
     def names(self) -> List[str]:
@@ -674,11 +866,12 @@ class Recording:
 
     def model(self, **kwargs: Any) -> "ReplayModel":
         """The chat function this recording serves."""
-        return ReplayModel(self.calls, **kwargs)
+        return ReplayModel(self.calls, source=self.source, **kwargs)
 
     def bus(self, bus: Any) -> "ReplayBus":
         """*bus*, with the recorded plane in front of it."""
-        return ReplayBus(bus, self.catalogue, self.dispatches)
+        return ReplayBus(bus, self.catalogue, self.dispatches,source=self.source,
+                         source_catalogue=self.source_catalogue)
 
 
 def open_for_replay(store: Optional[RunStore], run_id: str, *,
@@ -717,8 +910,12 @@ def open_for_replay(store: Optional[RunStore], run_id: str, *,
             f"the store and printed when a mission starts; they also ride "
             f"the opening frame as `mission_started.run_id`.") from None
 
+    except (CaptureUnavailable,ValueError):
+        raise ReplayRefused("Recorded run is unavailable under current source policy.") from None
+
     directory = store.directory(run_id)
-    calls = [line for line in _read_log(directory / MODEL_LOG)
+    source=_CapturedRecording(store,run_id,store.capture) if store.capture is not None else None
+    calls = [line for line in (source.all("model") if source is not None else _read_log(directory / MODEL_LOG))
              if line.get("request") is not None]
     if not calls:
         raise ReplayRefused(
@@ -746,10 +943,12 @@ def open_for_replay(store: Optional[RunStore], run_id: str, *,
             f"wrong — so pass the recorded objective, or omit it and the "
             f"run supplies it.")
 
-    lines = _read_log(directory / TOOL_LOG)
+    lines = source.all("tools") if source is not None else _read_log(directory / TOOL_LOG)
     catalogue: List[Dict[str, Any]] = []
+    source_catalogue=None
     for line in lines:
         if isinstance(line.get("catalogue"), list):
+            source_catalogue=line
             catalogue = [entry for entry in line["catalogue"]
                          if isinstance(entry, dict)]
     dispatches = [line for line in lines if line.get("tool")]
@@ -772,7 +971,7 @@ def open_for_replay(store: Optional[RunStore], run_id: str, *,
         catalogue=catalogue,
         protocol=str(opening[-1].get("protocol") or ""),
         max_steps=int(opening[-1].get("max_steps") or 0),
-        tools=tools,
+        tools=tools,source=source,source_catalogue=source_catalogue,
     )
 
 
@@ -797,7 +996,8 @@ class ReplayModel:
     """
 
     def __init__(self, calls: Sequence[Mapping[str, Any]], *,
-                 on_drift: Optional[Callable[[Dict[str, Any]], None]] = None):
+                 on_drift: Optional[Callable[[Dict[str, Any]], None]] = None, source=None):
+        self._source=source
         self._calls = [dict(call) for call in calls]
         self._served = 0
         self._on_drift = on_drift
@@ -837,6 +1037,7 @@ class ReplayModel:
                 f"before this point is on the record and the run's "
                 f"`mission_finished` says `incomplete`.")
         call = self._calls[self._served]
+        if self._source is not None:call=self._source.refresh("model",call)
         self._served += 1
         self._check(call, kind, messages)
         reply = call.get("reply") or {}
@@ -927,8 +1128,10 @@ class ReplayBus(_Proxy):
     """
 
     def __init__(self, bus: Any, catalogue: Sequence[Mapping[str, Any]],
-                 dispatches: Sequence[Mapping[str, Any]]) -> None:
+                 dispatches: Sequence[Mapping[str, Any]], *, source=None, source_catalogue=None) -> None:
         super().__init__(bus)
+        self._source=source
+        self._source_catalogue=source_catalogue
         self._described = {str(entry.get("name")): dict(entry)
                            for entry in catalogue if entry.get("name")}
         self._served: Dict[str, int] = {}
@@ -951,13 +1154,21 @@ class ReplayBus(_Proxy):
         """
         return self._missing
 
+    def _refresh_catalogue(self):
+        if self._source is not None and self._source_catalogue is not None:
+            current=self._source.refresh("tools",self._source_catalogue)
+            self._described={str(v["name"]):dict(v) for v in current.get("catalogue",[])
+                if isinstance(v,dict) and isinstance(v.get("name"),str)}
+
     def describe_tool(self, name: str) -> Dict[str, Any]:
+        self._refresh_catalogue()
         described = self._described.get(str(name))
         if described is not None:
             return dict(described)
         return object.__getattribute__(self, "_bus").describe_tool(name)
 
     def list_tools(self) -> List[str]:
+        self._refresh_catalogue()
         names = list(self._described)
         for name in object.__getattribute__(self, "_bus").list_tools():
             if name not in self._described:
@@ -992,8 +1203,13 @@ class ReplayBus(_Proxy):
                         f"to dispatch against the real plane."),
                 }))
         index = min(self._served.get(key, 0), len(recorded) - 1)
+        row=recorded[index]
+        if self._source is not None:
+            row=self._source.refresh("tools",row)
+            if _key(str(row.get("tool") or ""),row.get("arguments") or {})!=key:
+                raise ReplayRefused("Recorded tool arguments changed under current source policy.")
         self._served[key] = index + 1
-        result = recorded[index].get("result") or {}
+        result = row.get("result") or {}
         structured = result.get("structured")
         return _Result(
             exit_code=int(result.get("exit_code", 0)),

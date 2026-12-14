@@ -192,6 +192,7 @@ class TaskCheckpoint:
         self.store = store
 
     def save(self, run_id: str, document: Mapping[str, Any], *, export: bool = False) -> str:
+        document = self.store.project_native("native.task", dict(document))
         safe = _safe_json(dict(document))
         if safe != document:
             # A changed objective/ref identity cannot quietly become the original.
@@ -204,6 +205,11 @@ class TaskCheckpoint:
         path = root / "task-state.json"
         if export:
             path = root / "task-states" / (digest + ".json")
+            if self.store.capture is not None:
+                from core.runtime.capture_scope import active_capture, _directory
+                if active_capture() is None:
+                    _directory(path.parent)
+        self.store.seal_native("native.task",run_id,digest,slot="snapshot" if export else "current")
         atomic_write_text(path, raw.decode("utf-8"))
         return digest
 
@@ -214,9 +220,11 @@ class TaskCheckpoint:
             if not _DIGEST.fullmatch(digest):
                 raise ValueError("invalid checkpoint digest")
             path = root / "task-states" / (digest + ".json")
-        with path.open("rb") as stream:
-            raw = stream.read(MAX_STATE_BYTES + 1)
-        return self.decode(run_id, raw, digest=digest)
+        expected=self.store.authorize_native("native.task",run_id,digest,
+            slot="snapshot" if digest else "current")
+        raw=self.store.read_native_file(path,MAX_STATE_BYTES)
+        document = self.decode(run_id, raw, digest=expected)
+        return self.store.project_native("native.task.read", document)
 
     @staticmethod
     def decode(run_id: str, raw: bytes, *, digest: str = "") -> Dict[str, Any]:
@@ -642,4 +650,10 @@ class TaskContext:
         if self.scope is None or self.runs is None or not self.run_id:
             raise ValueError("scoped handoff export needs scope and a durable run store")
         digest = TaskCheckpoint(self.runs).save(self.run_id, self._document(), export=True)
-        return TaskHandoff(self.scope, self.run_id, digest)
+        pointer = TaskHandoff(self.scope, self.run_id, digest)
+        original = pointer.as_record()
+        projected = self.runs.project_native("native.task", original)
+        if projected != original:
+            from core.runtime.capture import CaptureUnavailable
+            raise CaptureUnavailable() from None
+        return pointer
