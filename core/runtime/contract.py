@@ -923,6 +923,7 @@ CLI_FLAGS: tuple[str, ...] = (
     "--swarm-steering",
     "--no-task-state", "--task-owner", "--task-thread",
     "--task-state-in", "--task-state-out",
+    "--capture",
     "--version",
 )
 

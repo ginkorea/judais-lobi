@@ -405,8 +405,12 @@ class Recorder:
 
     def __init__(self, store: RunStore, run_id: str, *,
                  side: Optional[Callable[[], Tuple[Any, Any]]] = None,
-                 capture: Optional[CapturePort] = None) -> None:
+                 capture: Optional[CapturePort] = None,
+                 beside: Any = None) -> None:
         directory = store.directory(run_id)
+        #: A recording kept by the host beside this one
+        #: (:mod:`core.runtime.capture_beside`).  Nothing here waits for it.
+        self.beside = beside
         self.run_id = run_id
         self.model_path = directory / MODEL_LOG
         self.tools_path = directory / TOOL_LOG
@@ -454,11 +458,17 @@ class Recorder:
                 capture_id = uuid.uuid4().hex
                 self._captured("model.request", {"capture_id": capture_id,
                     "at": now(), "kind": kind, "request": request})
+            elif self.beside is not None:
+                capture_id = uuid.uuid4().hex
+                self._offer("model.request", {"capture_id": capture_id,
+                    "kind": kind, "request": request})
             try:
                 got = ask(messages, **extra)
             except Exception:
                 self._captured("model.failed", {"capture_id": capture_id,
                     "at": now(), "kind": kind, "outcome": "failed"})
+                self._offer("model.failed", {"capture_id": capture_id,
+                    "kind": kind, "outcome": "failed"})
                 raise
             if isinstance(got, str) or got is None or not hasattr(got, "__iter__"):
                 if self.capture is not None and got is not None and not isinstance(got, str):
@@ -539,6 +549,13 @@ class Recorder:
                 record = self._captured("model.reply", record)
             fsync_append(self.model_path,
                          canonical(without_credentials(record)))
+        if self.beside is not None:
+            self._offer("model.reply", {
+                **{key: value for key, value in record.items() if key != "request"},
+                "capture_id": capture_id, "complete": complete,
+                "response_identity": (slot.metadata.response_identity()
+                    if slot is not None and slot.metadata is not None else
+                    {"schema":"judais.response-model/1", "state":"missing", "model":None})})
         return record
 
     # ── the tool plane ──────────────────────────────────────────────────
@@ -571,6 +588,7 @@ class Recorder:
         with self._lock:
             fsync_append(self.tools_path,
                          canonical(without_credentials(record)))
+        self._offer("tool.catalogue", {**record, "capture_id": uuid.uuid4().hex})
         return record
 
     def dispatch(self, tool: str, arguments: Dict[str, Any],
@@ -608,7 +626,16 @@ class Recorder:
                 record = self._captured("tool.reply", record)
             fsync_append(self.tools_path,
                          canonical(without_credentials(record)))
+        if self.beside is not None:
+            self._offer("tool.reply", {
+                **{key: value for key, value in record.items() if key != "arguments"},
+                "capture_id": capture_id})
         return record
+
+    def _offer(self, family: str, record: Dict[str, Any]) -> None:
+        """Hand the host one record and go on.  No host, no effect."""
+        if self.beside is not None:
+            self.beside.offer(family, {"at": now(), **record, "run_id": self.run_id})
 
     def _captured(self, family: str, record: Dict[str, Any]) -> Dict[str, Any]:
         if self.capture is None:
@@ -628,7 +655,12 @@ class Recorder:
 
     def tool_requested(self, tool: str, arguments: Dict[str, Any]) -> str:
         if self.capture is None:
-            return ""
+            if self.beside is None:
+                return ""
+            capture_id = uuid.uuid4().hex
+            self._offer("tool.request", {"capture_id": capture_id,
+                                         "tool": tool, "arguments": arguments})
+            return capture_id
         capture_id = uuid.uuid4().hex
         ack = self._captured("tool.request", {"capture_id": capture_id, "at": now(),
                                       "tool": tool, "arguments": arguments})
@@ -764,12 +796,17 @@ class RecordingBus(_Proxy):
             arguments = capture_decode(capture_encode(arguments))
         capture_id = self._recorder.tool_requested(tool_name, arguments)
         try:
-            with capture_invocation(capture_id, self._recorder._input_receipts.pop(capture_id, None)):
+            # Only a required capture travels with the call: recording beside it
+            # must not change one byte of what the tool server is sent.
+            with capture_invocation(capture_id if self._recorder.capture is not None else "",
+                                    self._recorder._input_receipts.pop(capture_id, None)):
                 result = object.__getattribute__(self, "_bus").dispatch(
                     tool_name, *args, action=action, deadline_s=deadline_s, **kwargs)
         except Exception:
             self._recorder._captured("tool.failed", {"capture_id": capture_id,
                 "at": now(), "tool": tool_name, "outcome": "failed"})
+            self._recorder._offer("tool.failed", {"capture_id": capture_id,
+                "tool": tool_name, "outcome": "failed"})
             raise
         try:
             self._recorder.dispatch(tool_name, arguments, result, capture_id=capture_id)

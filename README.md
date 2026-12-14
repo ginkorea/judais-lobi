@@ -592,6 +592,7 @@ surface and may move. Table in `CLI_FLAGS` order:
 | `--protocol` | `MISSION_PROTOCOL` | `json` (default) or `native` — tools declared as functions, `tool_choice=required`, several calls per turn. Off by default until measured |
 | `--no-stream` | `MISSION_STREAM=off` | ask for the whole reply at once instead of `answer_delta` fragments |
 | `--control` | `MISSION_CONTROL` | where NDJSON commands come **in**: `fd:N`, a FIFO, a path, or `-` — see [Talking to a mission while it runs](#talking-to-a-mission-while-it-runs----control) |
+| `--capture` | — | `fd:N`: a Unix socket the host records this mission over — every model request and reply and every tool call, beside the work. A channel that fails costs the recording only, and one `[capture]` line on stderr says so. See [recording a mission](docs/session-capture.md) |
 | `--gate-wait` | `MISSION_GATE_WAIT` | seconds a run waits at a gate for a `gate_decision` on `--control` before ending the turn at `awaiting_approval`. `0` = never wait; default 300 |
 | `--no-grounding` | `MISSION_NO_GROUNDING` | do not check this run's answers and do not ask a critic about them. The skill's `grounding:` block is still parsed — an unusable one still refuses at the door — and nothing is built from it: no validator, no critic, no repair turn, no caveat, no `grounding` record. For a conversational surface, where a figure comes from the tool catalogue rather than a tool result; not for one whose answers are governed findings |
 | `--defer-skills` | — | direct missions: begin with a compact configured-skill index and load full instructions, schemas and tool selection through `select_skills`; does not widen permissions or bypass gates. Swarm, campaign and recorded replay combinations are unsupported |
@@ -891,6 +892,7 @@ One line each. Release tags identify the exact source shipped to PyPI.
 
 | version | date | what it was |
 | --- | --- | --- |
+| [1.6.3](docs/releases/1.6.3.md) | 14 Dec 2026 | **The host can record a mission.** `--capture fd:N` sends every model request, reply and tool call to the host while the mission runs, and never makes it wait. Without the flag nothing changes. |
 | [1.6.2](docs/releases/1.6.2.md) | 14 Dec 2026 | **Skill selection that fits the model.** A selection loads as far as the served window allows and names the rest; a remembered selection is measured again at startup; non-ASCII text is counted at its real size; planning notes joined to an answer are dropped. |
 | [1.6.1](docs/releases/1.6.1.md) | 26 Sep 2026 | **Portable checkpoint validation.** Bounded, read-only capture of native checkpoint closures through a private process wire; exact-part integrity checks and run-lock exclusion. Does not resume or replay work, grant export access, or implement cross-host recovery. |
 | [1.6.0](docs/releases/1.6.0.md) | 20 Sep 2026 | **Reliable multi-turn missions.** Task-specific skill loading, remembered selections, source-bound task state and durable tool receipts; context compaction and bounded answer recovery; per-request usage, stop causes and explicit observation gaps. CLI/library parity, replay coverage and credential redaction strengthened. |
@@ -923,7 +925,7 @@ One line each. Release tags identify the exact source shipped to PyPI.
 
 ### Status
 
-**v1.6.2** — see the [release notes](docs/releases/1.6.2.md) for changes and
+**v1.6.3** — see the [release notes](docs/releases/1.6.3.md) for changes and
 integration checks. Mission mode, skill manifests, the grounding validator,
 `--swarm`, campaigns, the NDJSON mission stream and the published contract
 remain available. The current test inventory comes from `pytest --collect-only -q`,

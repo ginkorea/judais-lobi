@@ -1,6 +1,6 @@
 from setuptools import setup, find_packages
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 
 setup(
     name="judais-lobi",

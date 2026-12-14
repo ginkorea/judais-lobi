@@ -1268,6 +1268,7 @@ _FLAG_VALUES = {
     "--replay": "run_20260815T131102-9f3a1c04",
     "--protocol": "native",
     "--control": "fd:9",
+    "--capture": "fd:10",
     "--gate-wait": "45",
     "--mcp-timeout": "120",
     "--grant": "http.read,fs.write",

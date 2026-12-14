@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import argparse
+import contextlib
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Mapping
 from rich.console import Console
@@ -1186,64 +1188,122 @@ def _run_mission(elf, args, name, style):
     import traceback
 
     from core.redact import scrub
-    from core.runtime.capture import CaptureUnavailable, SocketCapture
 
-    capture = None
-    owned = False
     try:
-        if getattr(args, "capture", ""):
-            capture = getattr(args, "_session_capture", None)
-            if capture is None:
-                try:
-                    capture = SocketCapture(args.capture)
-                except CaptureUnavailable:
-                    raise SystemExit("--capture: the required host channel is unavailable") from None
-                owned = True
-                args._session_capture = capture
-        if owned:
-            from core.runtime.capture_scope import bind_capture
-            with bind_capture(capture, getattr(args, "capture_root", ""),
-                              expires_at=getattr(args, "capture_until", None)):
-                return _mission(elf, args, name, style)
-        return _mission(elf, args, name, style)
+        with _recording(args):
+            return _mission(elf, args, name, style)
     except Exception:
         sys.stderr.write(scrub(traceback.format_exc()))
         sys.stderr.flush()
         raise SystemExit(1)
+
+
+def _say_capture(text: str) -> None:
+    import sys
+    sys.stderr.write(text + "\n")
+    sys.stderr.flush()
+
+
+@contextmanager
+def _recording(args):
+    """The host's recording of this mission, held open while it runs.
+
+    ``--capture fd:N`` records beside the mission: nothing waits for the host
+    and a channel that is missing or fails costs the recording only
+    (:mod:`core.runtime.capture_beside`).
+
+    With ``--capture-root`` and ``--capture-until`` the mission's own files
+    live in the host's governed directory, and each is written only after the
+    host has masked it (:mod:`core.runtime.capture_scope`).  If that cannot
+    START, the mission runs without it and says so; its files then go to a
+    private directory that is removed at the end, because the governed one
+    holds masked files only.  Once started it cannot be dropped part way: the
+    run's files are there and only the host can open them.
+
+    Yields at once when the flags are absent or a caller already holds the
+    recording, so it may be entered around the agent and again inside.
+    """
+    descriptor = getattr(args, "capture", "")
+    if (not descriptor or getattr(args, "_session_capture", None) is not None
+            or getattr(args, "_capture_settled", False)):
+        yield
+        return
+    args._capture_settled = True
+    try:
+        if not getattr(args, "capture_root", ""):
+            from core.runtime.capture_beside import BesideCapture, report
+            args._beside_capture = beside = BesideCapture(descriptor)
+            try:
+                yield
+            finally:
+                del args._beside_capture
+                _say_capture(report(beside.close()))
+            return
+        from core.runtime.capture import CaptureUnavailable, SocketCapture
+        from core.runtime.capture_scope import bind_capture
+        port = None
+        scope = contextlib.ExitStack()
+        try:
+            port = SocketCapture(descriptor)
+            scope.enter_context(bind_capture(port, args.capture_root,
+                                             expires_at=getattr(args, "capture_until", None)))
+        except CaptureUnavailable:
+            if port is not None:
+                port.close()
+            from core.runtime.capture_beside import report
+            _say_capture(report({"recorded": 0, "channel": "channel_unavailable"}))
+            with _outside(args.capture_root):
+                yield
+            return
+        try:
+            with scope:
+                args._session_capture = port
+                yield
+        finally:
+            port.close()
+            del args._session_capture
     finally:
-        if owned and capture is not None:
-            capture.close()
-            if getattr(args, "_session_capture", None) is capture:
-                del args._session_capture
+        del args._capture_settled
 
 
 def _captured_mission(AgentClass, args):
-    """Bind required capture before constructing any native producer/client.
+    """Open the recording around the agent as well as the mission.
 
-    The outer CLI owns the channel. _run_mission also supports an explicit
-    library caller, but must neither replace nor close this already-bound port.
+    The agent's tools must not inherit the socket, and a governed directory is
+    bound before any store opens.  Where the files are governed, a failure is
+    reported without its text, which the host has not masked.
     """
-    from core.runtime.capture import CaptureUnavailable, SocketCapture
-    from core.runtime.capture_scope import bind_capture
-    capture = None
+    governed = False
     try:
-        capture = SocketCapture(args.capture)
-        with bind_capture(capture, args.capture_root, expires_at=getattr(args, "capture_until", None)):
-            args._session_capture = capture
+        with _recording(args):
+            governed = getattr(args, "_session_capture", None) is not None
             elf, name = _build_agent(AgentClass, args)
-            style = getattr(elf, "text_color", "cyan")
-            return _run_mission(elf, args, name, style)
+            return _run_mission(elf, args, name, getattr(elf, "text_color", "cyan"))
     except SystemExit as refusal:
-        if isinstance(refusal.code, str):
-            raise SystemExit("The required captured mission did not start; check the host channel and governed namespace.") from None
+        if governed and isinstance(refusal.code, str):
+            raise SystemExit("The governed mission did not start; check its host channel and directory.") from None
         raise
     except Exception:
-        raise SystemExit("The required captured mission could not start; no diagnostic content is disclosed.") from None
-    finally:
-        if capture is not None:
-            capture.close()
-            if getattr(args, "_session_capture", None) is capture:
-                del args._session_capture
+        if governed:
+            raise SystemExit("The governed mission could not start; its error text is withheld.") from None
+        raise
+
+
+@contextmanager
+def _outside(root):
+    """Files the environment aims into *root* go to a directory that is removed."""
+    import tempfile
+    aimed = [name for name in ("JUDAIS_LOBI_RUNS", "JUDAIS_LOBI_AUDIT",
+                               "JUDAIS_LOBI_APPROVALS", "JUDAIS_LOBI_MEMORY")
+             if Path(os.environ.get(name) or os.devnull).is_relative_to(root)]
+    before = {name: os.environ[name] for name in aimed}
+    with tempfile.TemporaryDirectory(prefix="judais-unrecorded-") as private:
+        for name in aimed:
+            os.environ[name] = str(Path(private) / Path(before[name]).relative_to(root))
+        try:
+            yield
+        finally:
+            os.environ.update(before)
 
 
 def _reconcile_approvals(approvals, orphaned):
@@ -1920,7 +1980,8 @@ def _mission(elf, args, name, style):
         recorder = Recorder(run_store, run_id, side=lambda: (
             getattr(side, "last_usage", None),
             list(getattr(side, "last_tool_calls", []) or [])),
-            capture=getattr(args, "_session_capture", None))
+            capture=getattr(args, "_session_capture", None),
+            beside=getattr(args, "_beside_capture", None))
         mission_ask = recorder.wrap(mission_ask, kind="mission")
         plain_ask = recorder.wrap(plain_ask, kind="plain")
         bus = recorder.bus(bus)
@@ -3084,12 +3145,16 @@ def _main(AgentClass):
     # entry point would pay a metadata lookup to print a line nobody asked
     # for.
     parser.add_argument("--capture", default="", metavar="fd:N",
-                        help="required governed host capture over an inherited Unix socket; "
-                             "model/tool calls wait for durable acknowledgement; mission only")
+                        help="an inherited Unix socket the host records this mission over: every "
+                             "model request, reply and tool call, beside the work and never in "
+                             "front of it; a channel that fails costs the recording only. "
+                             "Mission only")
     parser.add_argument("--capture-root", default="", metavar="DIRECTORY",
-                        help="host-owned private native namespace; required with --capture")
+                        help="keep the mission's own files in this host-governed directory, each "
+                             "masked by the host before it is written; with --capture and "
+                             "--capture-until")
     parser.add_argument("--capture-until", default="", metavar="UTC",
-                        help="host-owned absolute retention deadline; required with --capture")
+                        help="when the files under --capture-root expire; with it")
     parser.add_argument("--version", action="store_true",
                         help="print the installed judais-lobi version and "
                              "exit; says so plainly when this is an "
@@ -3632,8 +3697,8 @@ def _main(AgentClass):
             "RE-RUNS it from the recorded replies. Pass one.")
     if args.capture and not (args.mission or args.campaign or args.campaign_plan):
         parser.error("--capture is a mission host channel; pass --mission")
-    if len({bool(args.capture),bool(args.capture_root),bool(args.capture_until)}) != 1:
-        parser.error("--capture, --capture-root and --capture-until are required together")
+    if bool(args.capture_root) != bool(args.capture_until) or args.capture_root and not args.capture:
+        parser.error("--capture-root and --capture-until go together, with --capture")
     if args.capture and (args.approve or args.refuse):
         parser.error("captured mission approvals arrive through the verified host control channel")
     os.environ.setdefault("COQUI_TTS_LOG_LEVEL", "ERROR")

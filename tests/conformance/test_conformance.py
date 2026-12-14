@@ -131,7 +131,7 @@ CONFORMANCE: Dict[str, Any] = {
               "--task-state-in", "--task-state-out",
               "--cognition", "--compiled-context", "--graph-context",
               "--swarm-steering",
-              "--version"),
+              "--capture", "--version"),
 
     # The environment this platform exports into the child.
     "env": ("MCP_TOKEN", "MCP_CLIENT_NAME", "MCP_URL", "MCP_STDIO",

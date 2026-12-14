@@ -306,13 +306,12 @@ def test_outer_cli_binds_before_agent_build_and_keeps_one_port_until_reaped(tmp_
     with pytest.raises(CaptureUnavailable):active_capture()
 
 
-@pytest.mark.parametrize("failure",["root","build","mission"])
+@pytest.mark.parametrize("failure",["build","mission"])
 def test_outer_cli_startup_failure_closes_channel_and_never_discloses_content(tmp_path,monkeypatch,failure):
     from types import SimpleNamespace as NS
     from core import cli
     from core.runtime import capture
     port=Port();seen=[];root=tmp_path/"private"
-    if failure=="root":root.mkdir(mode=0o755);root.chmod(0o755)
     monkeypatch.setattr(capture,"SocketCapture",lambda descriptor:port)
     def build(cls,args):
         seen.append("build")
@@ -324,7 +323,6 @@ def test_outer_cli_startup_failure_closes_channel_and_never_discloses_content(tm
     with pytest.raises(SystemExit) as error:cli._captured_mission(object,args)
     assert "synthetic-private-startup-content" not in str(error.value)
     assert port.closed and not hasattr(args,"_session_capture")
-    if failure=="root":assert not seen and root.stat().st_mode&0o777==0o755
 
 
 def test_real_agent_bootstrap_reads_no_legacy_chat_database_or_dotenv(scope,tmp_path,monkeypatch):
@@ -347,8 +345,9 @@ def test_real_agent_bootstrap_reads_no_legacy_chat_database_or_dotenv(scope,tmp_
 
 
 @pytest.mark.parametrize("flags",[
-    ["--mission","--capture","fd:synthetic"],
     ["--mission","--capture-root","synthetic-root"],
+    ["--mission","--capture-until","2099-01-01T00:00:00+00:00"],
+    ["--mission","--capture","fd:synthetic","--capture-root","synthetic-root"],
     ["--mission","--capture","fd:synthetic","--capture-root","synthetic-root","--approve","ap_synthetic"],
 ])
 def test_cli_rejects_incomplete_or_unverified_capture_setup_before_agent_build(flags,monkeypatch):
