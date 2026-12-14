@@ -157,7 +157,7 @@ def test_a_host_that_never_answers_delays_nothing_and_the_end_by_at_most_the_dra
     ended = time.monotonic()
     facts = beside.close(0.3)
     assert time.monotonic() - ended < 1
-    assert facts["recorded"] == 0 and facts["reasons"]["mission_ended"] == 6
+    assert facts["recorded"] == 0 and facts["reasons"] == {"mission_ended": 7}
 
 
 def test_records_are_dropped_and_counted_when_they_do_not_fit():

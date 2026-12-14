@@ -54,6 +54,7 @@ class BesideCapture:
         self._missed: Counter = Counter()
         self._requests: dict = {}
         self._ending = False
+        self._settled = False
         self._busy_since = 0.0
         self._lost = ""
         self._seq = 0
@@ -112,6 +113,11 @@ class BesideCapture:
         if worker is not None and worker.is_alive() and not stalled:
             worker.join(drain_s)
         self._lose("mission_ended")
+        with self._ready:
+            if self._busy_since:
+                # Sent, and the host never answered for it.
+                self._missed["mission_ended"] += 1
+                self._busy_since, self._settled = 0.0, True
         return self.facts()
 
     # ── the background thread ───────────────────────────────────────────
@@ -157,6 +163,8 @@ class BesideCapture:
             except Exception:                    # noqa: BLE001
                 reason = "not_json"
             with self._ready:
+                if self._settled:
+                    return
                 self._busy_since = 0.0
                 if reason:
                     self._missed[reason] += 1
