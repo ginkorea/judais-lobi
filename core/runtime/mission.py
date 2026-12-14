@@ -352,6 +352,35 @@ _CHANNEL = re.compile(
     re.IGNORECASE)
 
 
+#: A reply that opens by planning itself rather than by answering.
+_PLANNING = re.compile(
+    r"^\s*(?:(?:we|i) (?:need|should|must|have|can|could|will)\b|we'll\b|let'?s\b"
+    r"|(?:the )?user (?:asks?|says?|wants?|is asking|requests?)\b|need to\b)",
+    re.IGNORECASE)
+
+#: Where two channels were joined: a sentence ends and the next begins with
+#: nothing between them.  Prose written as one text has a space or a newline.
+_SEAM = re.compile(r"(?<=[a-z0-9)`][.!?])(?:[\"'\u201d])?(?=[A-Z\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af*#|>])")
+
+
+def drop_planning(text: str) -> str:
+    """*text* without the planning a flattened channel put in front of it.
+
+    A harmony endpoint returns notes written outside ``final`` joined straight
+    onto the answer, so a person reads "We need to answer the question ..."
+    and then the answer, often in another language.  Cut only when both signs
+    are there: the reply opens by planning, and a later sentence starts with no
+    space before it.  Otherwise the text is returned as it came.
+    """
+    if not _PLANNING.match(text or ""):
+        return text
+    for seam in _SEAM.finditer(text):
+        rest = text[seam.end():]
+        if len(rest.strip()) >= 12 and not _PLANNING.match(rest):
+            return rest
+    return text
+
+
 def first_json_object(text: str) -> Optional[Dict[str, Any]]:
     """The first balanced ``{…}`` in *text* that parses as an object.
 
@@ -400,7 +429,8 @@ def first_json_object(text: str) -> Optional[Dict[str, Any]]:
 def strip_envelope(reply: str, *, preserve_trailing: bool = False) -> str:
     """Remove outer markers, optionally keeping an unfinished string's tail."""
     trim = str.lstrip if preserve_trailing else str.strip
-    return trim(_CHANNEL.sub("", trim(_FENCE.sub("", trim(reply or ""))), count=1))
+    return trim(drop_planning(
+        _CHANNEL.sub("", trim(_FENCE.sub("", trim(reply or ""))), count=1)))
 
 #: Bounds on a seeded conversation history, chosen as a safety net and not
 #: a working limit.  The one caller that seeds history today (TAIPAN's

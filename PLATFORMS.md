@@ -594,6 +594,7 @@ The rest of `contract.ENV_VARS`, which have no flag:
 | `LOCAL_API_BASE` / `LOCAL_MODEL` | the OpenAI-compatible endpoint on this host, and the name it serves (§8) |
 | `JUDAIS_LOBI_OUTPUT_PROFILE` | implicit output budget: `standard` (default, 8,192), `synthesis` (16,384), or `extended` (32,768); capped at half a known context capacity; unknown/blank selects standard |
 | `JUDAIS_LOBI_MAX_OUTPUT_TOKENS` | explicit positive output ceiling, overriding the profile; blank/garbage/non-positive selects the profile. Automatic recovery never raises an explicit ceiling (§8) |
+| `JUDAIS_LOBI_REASONING_EFFORT` | `low`, `medium` or `high`, sent by the local backend as `reasoning_effort`; unset or any other word sends nothing |
 | `JUDAIS_LOBI_AUDIT` | move the audit file (a path) or silence it (`none`/`off`) |
 | `JUDAIS_LOBI_RUNS` | move the run store (a path) or keep nothing (`none`/`off`) |
 | `JUDAIS_LOBI_APPROVALS` | move the approvals directory |

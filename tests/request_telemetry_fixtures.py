@@ -30,7 +30,7 @@ def with_request_telemetry(result, run_id, fresh_run_id=None):
         }
         # This replay fixture's mock backend has a one-token capacity. Keep
         # those negative headrooms visible; they are not live endpoint facts.
-        estimates, overhead = ((1050, 1109), 180) if run_id == "run_corpusjson-0001" else ((1531, 1605), 610)
+        estimates, overhead = ((1056, 1115), 180) if run_id == "run_corpusjson-0001" else ((1539, 1613), 612)
         requests = [{
             "request_id": f"{fresh_run_id or run_id}:direct:{index + 1}",
             "step_index": index, "started_at": ANY, "finished_at": ANY,

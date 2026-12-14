@@ -103,6 +103,16 @@ def _env_max_output_tokens(name: str = MAX_OUTPUT_TOKENS_ENV) -> Optional[int]:
         return None
     return tokens if tokens > 0 else None
 
+#: How hard a reasoning model thinks before it answers: ``low``, ``medium`` or
+#: ``high``, sent as ``reasoning_effort``. Unset or any other word sends nothing,
+#: and the server's default stands.
+REASONING_EFFORT_ENV = "JUDAIS_LOBI_REASONING_EFFORT"
+
+
+def _env_reasoning_effort(name: str = REASONING_EFFORT_ENV) -> Optional[str]:
+    word = (os.getenv(name) or "").strip().lower()
+    return word if word in ("low", "medium", "high") else None
+
 #: Seconds to wait on ``GET /models``.  Short: the probe is a convenience,
 #: and a capabilities lookup must never be the thing that hangs a CLI.
 PROBE_TIMEOUT = 5.0
@@ -569,6 +579,9 @@ class LocalBackend(Backend):
         body["max_tokens"] = (
             max_tokens if max_tokens is not None
             else self.output_bound)
+        effort = _env_reasoning_effort()
+        if effort is not None:
+            body["reasoning_effort"] = effort
         body.update(extra)
         if constrained is not None:
             # AFTER the passthrough, so the typed argument wins over a

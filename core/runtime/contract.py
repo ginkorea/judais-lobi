@@ -1078,6 +1078,10 @@ CLI_FLAGS: tuple[str, ...] = (
 #: living with a truncation: the bound is meant to be visible and
 #: undoable, never a ceiling nobody was consulted on.
 #:
+#: ``JUDAIS_LOBI_REASONING_EFFORT`` is ``low``, ``medium`` or ``high``, sent by
+#: the same backend as ``reasoning_effort``.  It has no flag for the same
+#: reason.  Unset or any other word sends nothing.
+#:
 #: Where a variable has a flag beside it, it is that flag's argparse
 #: default, so the flag still wins: a consumer that exports one and passes
 #: the other gets the one it passed.
@@ -1086,7 +1090,7 @@ ENV_VARS: tuple[str, ...] = (
     "MCP_TIMEOUT_S",
     "ELF_PERSONALITY", "TAI_PERSONALITY",
     "LOCAL_API_BASE", "LOCAL_MODEL", "JUDAIS_LOBI_MAX_OUTPUT_TOKENS",
-    "JUDAIS_LOBI_OUTPUT_PROFILE",
+    "JUDAIS_LOBI_OUTPUT_PROFILE", "JUDAIS_LOBI_REASONING_EFFORT",
     "MISSION_SKILL", "MISSION_SWARM", "MISSION_EVENTS", "MISSION_HISTORY",
     "MISSION_APPROVAL",
     "MISSION_SECONDS",

@@ -616,6 +616,7 @@ surface and may move. Table in `CLI_FLAGS` order:
 | `ELF_PERSONALITY`, `TAI_PERSONALITY` | persona files, on every entry point (`TAI_PERSONALITY` wins where both are set) |
 | `LOCAL_API_BASE`, `LOCAL_MODEL` | aim the `--provider local` backend |
 | `JUDAIS_LOBI_MAX_OUTPUT_TOKENS` | explicit default completion ceiling for the local backend; takes precedence over the output profile. Blank, unparseable or non-positive falls back to the profile. A completion that hits the ceiling says so as `usage.finish_reason` when usage is available |
+| `JUDAIS_LOBI_REASONING_EFFORT` | `low`, `medium` or `high`, sent by the local backend as `reasoning_effort`; unset or any other word sends nothing |
 | `JUDAIS_LOBI_OUTPUT_PROFILE` | implicit local-backend output target: `standard` (8,192; default), `synthesis` (16,384) or `extended` (32,768), capped at half a known context window to leave input space. Unknown values use `standard`; explicit operator/call ceilings take precedence |
 | `MISSION_SKILL`, `MISSION_SWARM`, `MISSION_EVENTS`, `MISSION_HISTORY`, `MISSION_SECONDS` | environment forms of `--skill`, `--swarm`, `--events`, `--history`, `--mission-seconds` |
 | `MISSION_APPROVAL`, `MISSION_RESUME`, `MISSION_REPLAY` | environment forms of `--approval`, `--resume`, `--replay` |
@@ -890,6 +891,7 @@ One line each. Release tags identify the exact source shipped to PyPI.
 
 | version | date | what it was |
 | --- | --- | --- |
+| [1.6.2](docs/releases/1.6.2.md) | 14 Dec 2026 | **Skill selection that fits the model.** A selection loads as far as the served window allows and names the rest; a remembered selection is measured again at startup; non-ASCII text is counted at its real size; planning notes joined to an answer are dropped. |
 | [1.6.1](docs/releases/1.6.1.md) | 26 Sep 2026 | **Portable checkpoint validation.** Bounded, read-only capture of native checkpoint closures through a private process wire; exact-part integrity checks and run-lock exclusion. Does not resume or replay work, grant export access, or implement cross-host recovery. |
 | [1.6.0](docs/releases/1.6.0.md) | 20 Sep 2026 | **Reliable multi-turn missions.** Task-specific skill loading, remembered selections, source-bound task state and durable tool receipts; context compaction and bounded answer recovery; per-request usage, stop causes and explicit observation gaps. CLI/library parity, replay coverage and credential redaction strengthened. |
 | 1.5.1 | 15 Sep 2026 | **the reader takes the vocabulary as it is spoken**. An `x-identifiers` entry body is the vocabulary's one open mapping — `kind` read and required, richer keys ignored without fault — where 1.5.0's closed-set validation silently erased the whole declaration for one unknown key it had never heard of. The bench plane now declares identifiers in the reference platform's frozen wire shape, `--no-declarations` withholds them, and `core.eval spine-pair` joins the two campaigns and proves which was which off the runs' own reasoning logs — so the subject spine (the design's A3) is measurable from this release on |
@@ -921,7 +923,7 @@ One line each. Release tags identify the exact source shipped to PyPI.
 
 ### Status
 
-**v1.6.1** — see the [release notes](docs/releases/1.6.1.md) for changes and
+**v1.6.2** — see the [release notes](docs/releases/1.6.2.md) for changes and
 integration checks. Mission mode, skill manifests, the grounding validator,
 `--swarm`, campaigns, the NDJSON mission stream and the published contract
 remain available. The current test inventory comes from `pytest --collect-only -q`,
